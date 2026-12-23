@@ -4,6 +4,8 @@ import json
 import os
 import re
 
+from .cpu_layout import describe
+from .settings_text import RESOLUTIONS, present
 from .storage import ManagerError, atomic_json, read_json
 
 
@@ -51,8 +53,7 @@ FIELDS = {
     "video.width": field(1280, "Initial window width.", "Video", env="ANYPS3_WINDOW_WIDTH", minimum=320, maximum=7680),
     "video.height": field(720, "Initial window height.", "Video", env="ANYPS3_WINDOW_HEIGHT", minimum=240, maximum=4320),
     "video.render_scale": field(1, "Multiplies internal width and height. Higher values improve detail and increase GPU work. Takes effect on the next launch.",
-                                "Video", env="ANYPS3_RENDER_SCALE", minimum=1, maximum=4, choices=[1, 2, 3, 4],
-                                label="Internal rendering resolution", choice_labels={"1": "Native (1×)", "2": "2×", "3": "3×", "4": "4×"}),
+                                "Video", env="ANYPS3_RENDER_SCALE", minimum=min(RESOLUTIONS), maximum=max(RESOLUTIONS), choices=list(RESOLUTIONS)),
     "video.fast_render_scale": field(True, "Renders only the higher resolution instead of both it and the native one. Turn off if a scaled game shows wrong images. "
                                      "No effect at the native resolution.", "Video", label="Fast rendering above native resolution", advanced=True),
     "audio.enabled": field(True, "Play game audio through SDL. Turn off for silent playback.", "Audio", label="Enable game audio"),
@@ -193,9 +194,9 @@ def set_value(lib, key, value, title=None, reset=False):
     return dict(key=key, value=effective(lib, title)[key])
 
 
-def schema(available=None, supported=None, title=None):
+def schema(available=None, supported=None, title=None, cpus=""):
     """available: runtime variables of the active build; supported: those of the
-    installed source, i.e. what a rebuild would provide."""
+    installed source, i.e. what a rebuild would provide; cpus: the effective run.cpus."""
     def has(spec, names):
         return names is None or not spec["env"] or not spec["env"].startswith("ANYPS3_") or spec["env"] in names
     result = {key: dict(spec, available=has(spec, available), supported=has(spec, supported))
@@ -206,7 +207,8 @@ def schema(available=None, supported=None, title=None):
     for spec in result.values():
         if spec.get("requires_recipe") and title and not recipe(title):
             spec.update(available=False, applies=False)
-    return result
+    result["run.cpus"]["status"] = describe(cpus, available, supported)
+    return present(result)
 
 
 def clean_environment():

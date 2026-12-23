@@ -101,23 +101,25 @@ class RealProtocolWalkthrough(unittest.TestCase):
         self.wait(lambda: self.window.saves.rowCount() == 1)
         self.idle()
         actions = self.window.saves.actions
-        actions['Backup now'].click()
+        actions['Back up now'].click()
         self.idle()
         backup, = list((self.lib.title_dir('BCES00511')/'backups').glob('*-manual-*.tar.*'))
         (save/'DATA').write_bytes(b'progress two')
-        with patch.object(QInputDialog, 'getItem', return_value=(backup.name, True)):
-            actions['Restore backup'].click()
+        with patch.object(QInputDialog, 'getItem', side_effect=lambda *args: (args[3][0], True)) as choice:
+            actions['Restore backup…'].click()
             self.idle()
+        self.assertIn('made by you', choice.call_args.args[3][0])
+        self.assertNotIn(backup.name, choice.call_args.args[3][0])
         self.assertEqual((save/'DATA').read_bytes(), b'progress one')
         self.window.saves.selectRow(0)
         export = self.fixture.root/'portable.zip'
         with patch.object(QFileDialog, 'getSaveFileName', return_value=(str(export), '')):
-            actions['Export'].click()
+            actions['Export…'].click()
             self.idle()
         self.assertTrue(export.is_file())
         (save/'DATA').write_bytes(b'progress three')
         with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(export), '')):
-            actions['Import save'].click()
+            actions['Import…'].click()
             self.idle()
         self.assertEqual((save/'DATA').read_bytes(), b'progress one')
         self.window.clear_jobs_button.click()

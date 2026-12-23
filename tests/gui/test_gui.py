@@ -138,9 +138,9 @@ class GuiTests(unittest.TestCase):
                 settings.got_schema({'settings': {'audio.enabled': dict(type='boolean', group='Audio', description='Game audio')}})
                 settings.got_values({'settings': {'audio.enabled': False}, 'overrides': {'audio.enabled': False}})
                 if operation == 'apply':
-                    settings.save('audio.enabled', lambda: False)
+                    settings.save('audio.enabled', False)
                 else:
-                    next(button for button in settings.findChildren(QPushButton) if button.text() == 'Inherit' and button.isEnabled()).click()
+                    next(button for button in settings.findChildren(QPushButton) if button.text() == 'Use global setting' and button.isEnabled()).click()
                 self.assertEqual(len(client.calls), 1)
                 exceptions = []
                 with patch.object(client, 'call', wraps=client.call) as requests, patch('sys.excepthook', side_effect=lambda *args: exceptions.append(args)):
@@ -158,10 +158,8 @@ class GuiTests(unittest.TestCase):
         dialog = Controllers(Client())
         try:
             columns = [dialog.table.horizontalHeaderItem(i).text() for i in range(dialog.table.columnCount())]
-            self.assertIn("Rumble", columns)
-            self.assertIn("Motion (accel + gyro)", columns)
-            self.assertEqual(dialog.table.item(0, columns.index("Rumble")).text(), "True")
-            self.assertEqual(dialog.table.item(0, columns.index("Motion (accel + gyro)")).text(), "False")
+            self.assertEqual(dialog.table.item(0, columns.index("Vibration")).text(), "Yes")
+            self.assertEqual(dialog.table.item(0, columns.index("Motion sensors")).text(), "No")
         finally:
             dialog.deleteLater()
 
