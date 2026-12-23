@@ -38,6 +38,58 @@ class NativeDiscTests(unittest.TestCase):
  assert(rejected);std::filesystem::remove_all(parent);
 ''')
 
+    def test_a_disk_wait_parks_only_its_thread_and_keeps_the_order_on_the_descriptor(self):
+        # The host's fsync/fdatasync/preadv2/read are replaced: the disk answers when the test says so. The expectation is LV2's:
+        # the calling thread sleeps, another one runs, results and file contents are those of the calls in program order.
+        test_runtime_objects.RuntimeObjectsTests().run_native(r'''
+ extern std::atomic<int> disk_gate,disk_error,disk_calls;extern std::atomic<bool> cold;
+ char parent[]="/tmp/anyps3-park-test-XXXXXX";assert(::mkdtemp(parent));s.fs.cache=parent;
+ const char name[]="/dev_hdd1/data";std::copy_n(name,sizeof name,mem.access(0x10000,sizeof name,true));r[8]=0;
+ assert(call(801,0x10000,0100|2,0x10100,0600)==0);const auto fd=mem.load(0x10100,4);
+ std::copy_n("abcdefgh",8,mem.access(0x10200,8,true));
+ // Alone, the boot thread has nobody to yield to: the call completes inline.
+ assert(call(803,fd,0x10200,8,0x10108)==0 && call(820,fd)==0 && disk_calls==1);
+ for(unsigned at:{0x10c00u,0x10c08u})mem.store(at,4,at==0x10c00?0x10500:0x10700);
+ r[3]=0x10010;r[4]=0x10c00;r[5]=0;r[6]=1000;r[7]=0x4000;r[8]=0;r[9]=0;ppu_thread_create(s);
+ ppu_schedule(s);const auto a=s.thread_id;ppu_schedule(s,true);const auto b=s.thread_id;assert(a!=b);
+ auto turn=[&](std::uint32_t id){for(unsigned i=0;i<20000 && s.thread_id!=id;++i){ppu_schedule(s);if(s.thread_id!=id)std::this_thread::sleep_for(std::chrono::microseconds(100));}
+    assert(s.thread_id==id);};
+ auto parks=[&](unsigned number,std::uint64_t x,std::uint64_t y=0,std::uint64_t z=0,std::uint64_t w=0){
+    try{call(number,x,y,z,w);}catch(const PpuBlocked&){assert(s.wait_kind==14 && r[3]==x);return true;}return false;};
+ for(const auto [number,error]:{std::pair{819u,0},{820u,0},{820u,EIO}}){
+    turn(a);disk_gate=0;disk_error=error;assert(parks(number,fd));
+    ppu_schedule(s,true);assert(s.thread_id==b);          // the other thread runs while the disk works
+    for(unsigned i=0;i<20;++i){ppu_schedule(s);assert(s.thread_id==b);}
+    assert(call(809,fd,0x10300)==0 && mem.load(0x10324,8)==8);  // stat needs no order
+    assert(parks(804,fd));                                // close waits for the operation in flight
+    disk_gate=1;ppu_schedule(s,true);                     // everybody blocked: the coordinator idles until the disk answers
+    assert(s.thread_id==a && r[3]==fd);
+    assert(call(number,fd)==(error?0x8001002bu:0u) && s.fs.io.empty());
+    turn(b);assert(!s.wait_kind && s.fs.files.size()==1);
+ }
+ // A read whose tail is not in the page cache: the cached head is kept, the rest arrives in the same buffer.
+ turn(a);assert(call(818,fd,2,0,0x10108)==0);disk_gate=0;disk_error=0;cold=true;mem.store(0x10400,8,0);mem.store(0x10108,8,77);
+ assert(parks(802,fd,0x10400,64,0x10108) && mem.load(0x10400,8)==0 && mem.load(0x10108,8)==77);
+ ppu_schedule(s,true);assert(s.thread_id==b && parks(818,fd,0,1,0x10110));disk_gate=1;ppu_schedule(s,true);
+ assert(s.thread_id==a && call(802,fd,0x10400,64,0x10108)==0 && mem.load(0x10108,8)==6 && mem.load(0x10400,4)==0x63646566 && mem.load(0x10404,4)==0x67680000);
+ turn(b);assert(call(818,fd,0,1,0x10110)==0 && mem.load(0x10110,8)==8);   // the position after the whole read
+ // An error before the first byte is the call's error; a wrong descriptor never waits.
+ turn(a);assert(call(818,fd,0,0,0x10108)==0);disk_error=EIO;assert(parks(802,fd,0x10400,8,0x10108));
+ ppu_schedule(s,true);turn(a);assert(call(802,fd,0x10400,8,0x10108)==0 && mem.load(0x10108,8)==1);  // one cached byte
+ assert(call(820,99)==0x8001002a);assert(call(804,fd)==0 && s.fs.files.empty());std::filesystem::remove_all(parent);
+}
+std::atomic<int> disk_gate{1},disk_error{0},disk_calls{0};std::atomic<bool> cold{false};
+static int disk(){++disk_calls;while(!disk_gate)std::this_thread::sleep_for(std::chrono::microseconds(50));if(disk_error){errno=disk_error;return -1;}return 0;}
+extern "C" int fsync(int){return disk();}
+extern "C" int fdatasync(int){return disk();}
+// The "page cache" holds one byte of each request; the rest needs the disk.
+extern "C" ssize_t preadv2(int fd,const iovec* v,int,off_t,int flags){
+ if(flags!=RWF_NOWAIT)std::abort();
+ static thread_local bool head=false;if(cold && (head=!head)==false){errno=EAGAIN;return -1;}
+ return ::syscall(SYS_read,fd,v->iov_base,cold?std::size_t(1):v->iov_len);}
+extern "C" ssize_t read(int fd,void* p,std::size_t n){if(cold && disk())return -1;return ::syscall(SYS_read,fd,p,n);
+''')
+
     def test_file_descriptors_real_io_offsets_eof_and_readonly_disc(self):
         test_runtime_objects.RuntimeObjectsTests().run_native(r'''
  char parent[]="/tmp/anyps3-io-test-XXXXXX";assert(::mkdtemp(parent));

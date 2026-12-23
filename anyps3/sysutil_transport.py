@@ -28,6 +28,7 @@ CPP = SAVE_CPP + TROPHY_CPP + VSH_UI_CPP + NPCU_CPP + GAMEDATA_CPP + r'''
 // True while a channel-1 PacketRead would park: the SAVE UI is open and neither a reply nor guest data is pending.
 template<class State> static bool sysutil_save_ui_waiting(State& s) {
     const auto& u=s.settings.vsh_ui;
+    if(s.settings.savedata.committing)return true;
     if(!u.open || u.kind==NativeVshUi::Message || !s.settings.savedata.replies.empty())return false;
     const auto& bytes=*s.mmapper.objects.front().bytes;const unsigned size=0x8000+16;
     return !((std::uint32_t(bytes[size])<<24)|(std::uint32_t(bytes[size+1])<<16)|(std::uint32_t(bytes[size+2])<<8)|bytes[size+3]);
@@ -42,14 +43,14 @@ template<class State> [[maybe_unused]] static void sysutil_park_service(State& s
     if(now<u.park_poll)return;
     u.park_poll=now+std::chrono::milliseconds(1);
     GuestMemory::RawPermit legacy_transport(s.memory);
-    vsh_ui_poll(s);
+    vsh_ui_poll(s);savedata_vsh::poll_commit(s);
     if(sysutil_save_ui_waiting(s))return;
     for(const auto& [thread,cond]:u.parked)for(auto& t:s.ppu_threads)
         if(t.thread_id==thread && t.wait_kind==4 && t.wait_id==cond){t.wait_kind=0;t.resume_cond=cond;s.reschedule=true;}
     u.parked.clear();
 }
 static bool service_sysutil_connect(PpuState& s, std::uint64_t cond_id) {
-    vsh_ui_poll(s);
+    vsh_ui_poll(s);savedata_vsh::poll_commit(s);
     // Each channel owns four system conditions 0x86000000+(channel*4+c)*0x100
     // (kernel_sync.py): libsysutil waits for a reply on one and, in PacketWrite
     // (0x2011362c, ring full), for free space on another (0x86000500 for SAVE raw).
@@ -99,6 +100,8 @@ static bool service_sysutil_connect(PpuState& s, std::uint64_t cond_id) {
         if(!save.replies.empty())return true;
         s.settings.vsh_ui.park_pending=true;return false;
     }
+    // The same wait while a commit is flushed to the host disk.
+    if(channel==1 && !size && save.committing){s.settings.vsh_ui.park_pending=true;return false;}
     if (word(base+20)!=2 || word(base+24)!=1 || !size) return false;
     if (offset!=0x400 || capacity!=0x7c00 || start>=capacity || size>capacity)
         throw std::runtime_error("invalid sysutil request ring");
@@ -113,7 +116,7 @@ static bool service_sysutil_connect(PpuState& s, std::uint64_t cond_id) {
             throw std::runtime_error("SAVE request on wrong/unconnected channel or before draining reply");
         savedata_vsh::request(s,request);
         if(!save_publish(size)){
-            if(!s.settings.vsh_ui.open || s.settings.vsh_ui.kind==NativeVshUi::Message)
+            if(!save.committing && (!s.settings.vsh_ui.open || s.settings.vsh_ui.kind==NativeVshUi::Message))
                 throw std::runtime_error("SAVE command produced no response");
             s.memory.mark_write(bytes.data()+base,0x8000);
             const auto next=(start+size)%capacity;put(base+12,next);put(base+8,next);put(base+16,0);put(base+20,0);put(base+24,0);

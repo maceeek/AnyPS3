@@ -31,7 +31,9 @@ struct ProcessState {
 // count<<32|pc of the last head that exited there (a static fact of the translation, never stale).
 struct PpuCpu : PpuContext { bool ppu_trace=false,ppu_defer_allowed=false,ppu_block_pending=false; std::uint64_t ppu_slice_end=UINT64_MAX,ppu_head_end=UINT64_MAX,ppu_head_exit=0;
     // Host-call return prediction of translated pages (ppu_emit.py); not guest state.
-    std::uint32_t ppu_ret_depth=0,ppu_ret_limit=64; std::uint32_t ppu_ret_stack[64]={}; };
+    std::uint32_t ppu_ret_depth=0,ppu_ret_limit=64; std::uint32_t ppu_ret_stack[64]={};
+    // Address of GuestMemory::inline_view.base for the access stubs (ppu_compact.py); set once by PpuState.
+    std::uint8_t* const* ppu_inline_base=nullptr; };
 struct PpuState : PpuCpu {
 private:
     std::unique_ptr<ProcessState> owned_process;
@@ -126,7 +128,7 @@ public:
         spu_ext(process.spu_ext),
         rsx_net_ext(process.rsx_net_ext),
         execution(process.execution),
-        supervisor(process.supervisor){thread_atexit=process.thread_atexit;}
+        supervisor(process.supervisor){thread_atexit=process.thread_atexit;ppu_inline_base=&memory.inline_view.base;}
     explicit PpuState(ProcessState& owner):process(owner),memory(process.memory),
         fs(process.fs),
         pad(process.pad),
@@ -171,7 +173,7 @@ public:
         spu_ext(process.spu_ext),
         rsx_net_ext(process.rsx_net_ext),
         execution(process.execution),
-        supervisor(process.supervisor){thread_atexit=process.thread_atexit;}
+        supervisor(process.supervisor){thread_atexit=process.thread_atexit;ppu_inline_base=&memory.inline_view.base;}
     PpuState(const PpuState&)=delete; PpuState& operator=(const PpuState&)=delete;
 };
 '''

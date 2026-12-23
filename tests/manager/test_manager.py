@@ -183,6 +183,22 @@ class ManagerTests(unittest.TestCase):
         env = settings.run_environment(self.lib, "BCES00511", values, [], self.root)
         self.assertNotIn("ANYPS3_RSX_RECORDER", env)
 
+    def test_scaled_launches_use_the_fast_path_and_native_ones_do_not(self):
+        self.import_title()
+        values = settings.effective(self.lib, "BCES00511")
+        fast = {"ANYPS3_RENDER_SCALE_LAZY_NATIVE": "1", "ANYPS3_RENDER_SCALE_MSAA": "1", "ANYPS3_RENDER_SCALE_MSAA_LOAD": "1", "ANYPS3_RSX_FLIGHTS": "8"}
+        available = ["ANYPS3_RENDER_SCALE", *fast]
+
+        def launch(scale, enabled=True, reads=available):
+            values.update({"video.render_scale": scale, "video.fast_render_scale": enabled})
+            env = settings.run_environment(self.lib, "BCES00511", values, reads, self.root)
+            return {k: v for k, v in env.items() if k in fast}
+        self.assertEqual(launch(2), fast)
+        self.assertEqual(launch(1), {})
+        self.assertEqual(launch(2, enabled=False), {})
+        self.assertEqual(launch(2, reads=["ANYPS3_RENDER_SCALE", "ANYPS3_RSX_FLIGHTS"]), {"ANYPS3_RSX_FLIGHTS": "8"})
+        self.assertEqual(launch(2, reads=list(fast)), {})   # a build without render scale
+
     def test_disabled_play_and_tool_environments_silent_and_unavailable_switch_omitted(self):
         self.import_title()
         ambient = {"ANYPS3_AUDIO_AUDIBLE": "1", "SDL_AUDIODRIVER": "pulseaudio",

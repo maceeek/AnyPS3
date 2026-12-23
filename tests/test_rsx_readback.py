@@ -80,6 +80,39 @@ static void sample_grid(bool split=false){
  std::puts("PASS sample-grid alias: fixed physical bytes, preserved remainder, partial readback, GPU merge");
 }
 
+// A swizzled 16-bit depth picture (shadow map): two pixels share a word of the layout, so upload and readback run on the device.
+static void swizzled_depth(unsigned w,unsigned h){
+ PpuState s;setup_draw(s,8,8,256,false);auto& gpu=s.rsx;auto& m=s.memory;
+ gpu.renderer=std::make_unique<NativeVulkan>();auto& vk=*gpu.renderer;rsxgraphics::Session session(vk,s);session.observe();gpu.graphics_session=&session;
+ const unsigned base=0x90000;
+ // Independent expectation: Morton order, x first, the longer side's bits on top.
+ auto place=[&](unsigned x,unsigned y){unsigned at=0,bit=0;for(unsigned i=1;i<w || i<h;i*=2){if(i<w)at|=(x&i?1u:0u)<<bit++;if(i<h)at|=(y&i?1u:0u)<<bit++;}return at*2;};
+ auto value=[&](unsigned x,unsigned y,unsigned seed){return (x*977+y*3571+seed)&0xffffu;};
+ auto put=[&](unsigned seed){for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x)m.store(0xc0000000+base+place(x,y),2,value(x,y,seed));};
+ auto word=[&](unsigned address){std::uint8_t b[2];m.range(address,2,false).read(0,b,2);return unsigned(b[0]<<8|b[1]);};
+ put(5);m.store(0xc0000000+base+w*h*2,4,0xdeadbeef);
+ auto t=rsxdraw::bind_target(s,0xfeed0000,base,w*2,w,h,2);t.swizzle_width=w;t.swizzle_height=h;
+ auto& first=session.bind(t,w,h,1,1,true);
+ assert(first.readback->words.size()==w*h/2 && first.readback->runs.size()==1 && first.image->format==VK_FORMAT_D16_UNORM);
+ // Upload: the image holds the guest's values.
+ auto at=vk.graphics_transfer(*session.batch,first.image,VK_IMAGE_ASPECT_DEPTH_BIT,2);vk.graphics_finish(*session.batch);
+ for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){std::uint16_t v;std::memcpy(&v,static_cast<const char*>(session.batch->map)+at+2*(y*w+x),2);if(v!=value(x,y,5))throw std::runtime_error("swizzled depth upload");}
+ vk.graphics_reset(*session.batch);
+ // Readback: every pixel lands on its Morton address, nothing beyond the picture changes.
+ std::vector<std::uint16_t> pixels(w*h);for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x)pixels[y*w+x]=value(x,y,40000);
+ vk.graphics_transfer(*session.batch,first.image,VK_IMAGE_ASPECT_DEPTH_BIT,2,pixels.data());session.dirty_surface(first);const auto dispatches=vk.graphics_readback_dispatches;
+ session.flush();assert(vk.graphics_readback_dispatches==dispatches+1);
+ for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x)if(word(0xc0000000+base+place(x,y))!=value(x,y,40000))throw std::runtime_error("swizzled depth readback");
+ assert(word(0xc0000000+base+w*h*2)==0xdead && word(0xc0000002+base+w*h*2)==0xbeef);
+ // A smaller shadow map over a dirty larger one: the tail outside it survives (merge with a remainder).
+ if(h>1 && h>=w){auto& big=session.bind(t,w,h,1,1,true);for(auto& v:pixels)v=std::uint16_t(v^0x5a5a);
+  vk.graphics_transfer(*session.batch,big.image,VK_IMAGE_ASPECT_DEPTH_BIT,2,pixels.data());session.dirty_surface(big);
+  auto half=rsxdraw::bind_target(s,0xfeed0000,base,w*2,w,h/2,2);half.swizzle_width=w;half.swizzle_height=h/2;auto& top=session.bind(half,w,h/2,1,1,true);
+  std::vector<std::uint16_t> zero(w*h/2,0x1234);vk.graphics_transfer(*session.batch,top.image,VK_IMAGE_ASPECT_DEPTH_BIT,2,zero.data());session.dirty_surface(top);session.flush();
+  for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){const unsigned a=place(x,y),want=a<w*h?0x1234u:value(x,y,40000)^0x5a5au;if(word(0xc0000000+base+a)!=want)throw std::runtime_error("swizzled depth merge");}}
+ gpu.graphics_session=nullptr;std::printf("PASS swizzled depth %ux%u: device upload, readback, merge\n",w,h);
+}
+
 static void allocator_edges(){
  PpuState s;setup_draw(s,128,64,512,false);s.rsx.renderer=std::make_unique<NativeVulkan>();auto& vk=*s.rsx.renderer;rsxgraphics::Session session(vk,s);session.observe();s.rsx.graphics_session=&session;
  auto target=rsxdraw::bind_target(s,0xfeed0000,0,512,128,64);auto& surface=session.bind(target,128,64,1,8,false);
@@ -147,7 +180,7 @@ static void protected_backing_lifetime(){
  assert(!backing.expired());session.leave_fifo();assert(backing.expired() && session.guard.armed_readonly.empty());
  std::puts("PASS protected backing stays pinned through unmap/eviction until permissions are released");
 }
-int main(){try{intervals();pack_bits();sample_grid();sample_grid(true);allocator_edges();snapshot_pages();large_readback();protected_backing_lifetime();}catch(const std::exception& e){std::fprintf(stderr,"FAIL %s\n",e.what());return 1;}}
+int main(){try{intervals();pack_bits();sample_grid();sample_grid(true);swizzled_depth(16,16);swizzled_depth(8,32);swizzled_depth(64,8);swizzled_depth(512,1024);allocator_edges();snapshot_pages();large_readback();protected_backing_lifetime();}catch(const std::exception& e){std::fprintf(stderr,"FAIL %s\n",e.what());return 1;}}
 '''
 
 def native_source():
@@ -164,4 +197,4 @@ class ReadbackTests(unittest.TestCase):
             p=subprocess.run([str(root/'test')],env=env,capture_output=True,text=True,timeout=120)
             self.assertEqual(p.returncode,0,p.stdout+p.stderr)
             self.assertNotIn('Validation Error',p.stdout+p.stderr);self.assertNotIn('Validation Warning',p.stdout+p.stderr)
-            self.assertEqual(p.stdout.count('PASS '),8)
+            self.assertEqual(p.stdout.count('PASS '),12)

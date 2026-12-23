@@ -88,7 +88,9 @@ public:
         std::fprintf(stderr,"%s\n",line.c_str());
     }
 private:
-    static VkResult vkQueueSubmit(VkQueue q,std::uint32_t n,const VkSubmitInfo* s,VkFence f){VkCallTimer t(VcQueueSubmit,n?s[0].commandBufferCount:0);return ::vkQueueSubmit(q,n,s,f);}
+    // VkQueue is externally synchronized: the draw recorder submits while the owner presents a held flip.
+    static std::mutex& graphics_queue_mutex(){static std::mutex mutex;return mutex;}
+    static VkResult vkQueueSubmit(VkQueue q,std::uint32_t n,const VkSubmitInfo* s,VkFence f){VkCallTimer t(VcQueueSubmit,n?s[0].commandBufferCount:0);std::lock_guard<std::mutex> lock(graphics_queue_mutex());return ::vkQueueSubmit(q,n,s,f);}
     // The space before '(' keeps execution.py's GPU-wait rewrite (which wraps every call site in execution_gpu_wait) off these definitions.
     static VkResult vkWaitSemaphores (VkDevice d,const VkSemaphoreWaitInfo* i,std::uint64_t timeout){VkCallTimer t(VcWaitSemaphores,timeout);return ::vkWaitSemaphores (d,i,timeout);}
     static VkResult vkWaitForFences (VkDevice d,std::uint32_t n,const VkFence* f,VkBool32 all,std::uint64_t timeout){VkCallTimer t(VcWaitForFences,n);return ::vkWaitForFences (d,n,f,all,timeout);}
@@ -108,7 +110,7 @@ private:
     static void vkCmdPipelineBarrier(VkCommandBuffer c,VkPipelineStageFlags src,VkPipelineStageFlags dst,VkDependencyFlags f,std::uint32_t nm,const VkMemoryBarrier* m,std::uint32_t nb,const VkBufferMemoryBarrier* b,std::uint32_t ni,const VkImageMemoryBarrier* i){VkCallTimer t(VcPipelineBarrier);
         graphics_command_recorded();graphics_work_add(WorkPipelineBarriers);if(graphics_last_kind()==MarkOther)graphics_last_kind()=MarkBarrier;::vkCmdPipelineBarrier(c,src,dst,f,nm,m,nb,b,ni,i);}
     static VkResult vkAcquireNextImageKHR(VkDevice d,VkSwapchainKHR s,std::uint64_t timeout,VkSemaphore sem,VkFence f,std::uint32_t* index){VkCallTimer t(VcAcquire);return ::vkAcquireNextImageKHR(d,s,timeout,sem,f,index);}
-    static VkResult vkQueuePresentKHR(VkQueue q,const VkPresentInfoKHR* i){VkCallTimer t(VcPresent);return ::vkQueuePresentKHR(q,i);}
+    static VkResult vkQueuePresentKHR(VkQueue q,const VkPresentInfoKHR* i){VkCallTimer t(VcPresent);std::lock_guard<std::mutex> lock(graphics_queue_mutex());return ::vkQueuePresentKHR(q,i);}
     static VkResult vkCreateBuffer(VkDevice d,const VkBufferCreateInfo* ci,const VkAllocationCallbacks* a,VkBuffer* out){VkCallTimer t(VcCreateBuffer,ci->size);
         ::RsxPerfCounters::add(::RsxPerfCounters::vk_buffers);const auto r=::vkCreateBuffer(d,ci,a,out);if(r==VK_SUCCESS){VkMemoryRequirements req{};::vkGetBufferMemoryRequirements(d,*out,&req);resource_stats().add("buffers",resource_id(*out),req.size);}return r;
     }

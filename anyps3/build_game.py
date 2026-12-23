@@ -9,6 +9,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
+from .spu_entries import check as check_entries
 from .bundle import combine
 from .elf import ElfImage
 from .errors import AnyPS3Error
@@ -157,7 +158,7 @@ def build(game: Path, firmware: Path, profile: Path, key: Path, output: Path, *,
                               extra_entries=tuple(seeds),additional_imports=tuple(imports),native_modules=tuple(catalog),
                               code_tocs=tuple((r['relocation']['base'],r['relocation']['next_base'],r['relocation']['toc'])
                                               for r in integrity_reports))
-    program=replace(program,spu_images=tuple(spu_images),spu_overlays=tuple(spu_overlays))
+    program=replace(program,spu_images=tuple(spu_images),spu_overlays=tuple(spu_overlays),spu_entry_digests=check_entries(spec.get('spu_entry_digests',[])))
     units = program.cpp_units(max_steps=max_steps, units=translation_units)
     report = program.report()
     report.update(spu_discovery=spu_discovery,

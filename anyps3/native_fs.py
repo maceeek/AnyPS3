@@ -10,6 +10,10 @@ TYPES = r'''
 #include <dirent.h>
 #include <map>
 #include <memory>
+#include <atomic>
+#include <thread>
+#include <vector>
+#include <sys/uio.h>
 struct NativeFilesystem {
     struct Error {std::uint32_t code;};
     static std::uint32_t host_error(int code){
@@ -38,6 +42,22 @@ struct NativeFilesystem {
         File(const File&)=delete;File& operator=(const File&)=delete;
     };
     std::map<std::uint32_t,std::unique_ptr<File>> files;
+    // A host operation that waits for the disk (fsync, a read outside the page cache) runs on its own thread. LV2 blocks only
+    // the calling PPU thread; executed inline it stopped every PPU, SPU and RSX reader behind the coordinator's raw permit for
+    // 6-10 ms. Keyed by the calling guest thread, whose syscall is retried and collects the result (wait kind 14, id = descriptor).
+    struct Io {
+        std::uint32_t descriptor=0,operation=0;std::vector<std::uint8_t> bytes;
+        std::int64_t count=0;int error=0;std::atomic<bool> done{false};std::thread thread;
+        ~Io(){if(thread.joinable())thread.join();}
+    };
+    std::map<std::uint32_t,std::unique_ptr<Io>> io;
+    bool io_ready(std::uint32_t thread,std::uint32_t descriptor)const{
+        // The caller waits for its own operation; every other user of the descriptor waits until none is in flight, so that
+        // position, data and close keep the order of the guest's calls.
+        if(const auto own=io.find(thread);own!=io.end())return own->second->done.load(std::memory_order_acquire);
+        for(const auto& [owner,job]:io)if(job->descriptor==descriptor)return false;
+        return true;
+    }
     std::filesystem::path disc;
     bool disc_casefold=false;
     std::filesystem::path cache_root,cache;
@@ -229,6 +249,47 @@ CPP=r'''
     mem.store(output+12,8,st.st_atime);mem.store(output+20,8,st.st_mtime);mem.store(output+28,8,st.st_ctime);
     mem.store(output+36,8,S_ISDIR(st.st_mode)?path.block:st.st_size);mem.store(output+44,8,path.block);
 }
+// The scheduler can run another PPU context while this one waits for the host. Otherwise (boot thread alone, module load) the
+// operation stays inline: nobody else could use the time.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"   // a program without threads has neither its definition nor a caller
+[[noreturn]] static void ppu_block(PpuState& s,unsigned kind,std::uint64_t id); // threads.py
+#pragma GCC diagnostic pop
+static bool native_fs_parkable(const PpuState& s){return s.ppu_threads.size()>1 && !s.module_loading;}
+static void native_fs_order(PpuState& s,std::uint32_t descriptor){
+    if(!s.fs.io.empty() && !s.fs.io_ready(s.thread_id,descriptor))ppu_block(s,14,descriptor);
+}
+template<class Work> [[noreturn]] static void native_fs_start(PpuState& s,std::uint32_t descriptor,Work work){
+    auto job=std::make_unique<NativeFilesystem::Io>();job->descriptor=descriptor;job->operation=std::uint32_t(s.r[11]);
+    auto* raw=job.get();
+    job->thread=std::thread([raw,work=std::move(work)]() mutable{anyps3_slice::compute_thread();work(*raw);raw->done.store(true,std::memory_order_release);});
+    s.fs.io.emplace(s.thread_id,std::move(job));ppu_block(s,14,descriptor);
+}
+// Reads what the page cache already holds; false: the rest needs the disk (or the host cannot tell).
+static bool native_fs_read_cached(int fd,std::vector<std::uint8_t>& bytes,std::int64_t& count){
+#if defined(__linux__) && defined(RWF_NOWAIT)
+    while(std::size_t(count)<bytes.size()){
+        iovec part{bytes.data()+count,bytes.size()-std::size_t(count)};
+        const auto n=::preadv2(fd,&part,1,-1,RWF_NOWAIT);
+        if(n<0){if(errno==EINTR)continue;return false;}
+        if(!n){ // End of file, unless the kernel (5.9/5.10) answers 0 for data that is not cached: only the size decides.
+            struct stat info{};const auto at=::lseek(fd,0,SEEK_CUR);
+            return at>=0 && !::fstat(fd,&info) && S_ISREG(info.st_mode) && at>=info.st_size;}
+        count+=n;
+    }
+    return true;
+#else
+    (void)fd;(void)bytes;(void)count;return false;
+#endif
+}
+static void native_fs_read_rest(int fd,NativeFilesystem::Io& job){
+    while(std::size_t(job.count)<job.bytes.size()){
+        const auto n=::read(fd,job.bytes.data()+job.count,job.bytes.size()-std::size_t(job.count));
+        if(n<0){if(errno==EINTR)continue;job.error=errno;return;}
+        if(!n)return;
+        job.count+=n;
+    }
+}
 [[maybe_unused]] static std::uint32_t native_fs_syscall(PpuState& s){
     auto& r=s.r;auto& mem=s.memory;
     try{
@@ -279,9 +340,18 @@ CPP=r'''
     }
     if(r[11]==802 || r[11]==803 || r[11]==804 || r[11]==809 || r[11]==818 || r[11]==819 || r[11]==820){
         const auto it=s.fs.files.find(std::uint32_t(r[3]));if(it==s.fs.files.end())return 0x8001002a;
-        auto& file=*it->second;
+        auto& file=*it->second;const auto descriptor=std::uint32_t(r[3]);
+        std::unique_ptr<NativeFilesystem::Io> job;
+        if(r[11]!=809){native_fs_order(s,descriptor);
+            if(const auto own=s.fs.io.find(s.thread_id);own!=s.fs.io.end()){job=std::move(own->second);s.fs.io.erase(own);
+                if(job->descriptor!=descriptor || job->operation!=r[11])throw std::runtime_error("filesystem wait resumed by another operation");}}
         if(r[11]==819 || r[11]==820){
             if(!(file.flags&3))return 0x8001002a;
+            const bool data=r[11]==819;
+            if(job)return job->error?NativeFilesystem::host_error(job->error):0;
+            if(native_fs_parkable(s))native_fs_start(s,descriptor,[fd=file.fd,data](NativeFilesystem::Io& io){
+                int result;do{result=data?::fdatasync(fd) : ::fsync(fd);}while(result<0 && errno==EINTR);
+                if(result)io.error=errno;});
             int result;do{result=r[11]==819?::fdatasync(file.fd) : ::fsync(file.fd);}while(result<0 && errno==EINTR);
             return result?NativeFilesystem::host_error(errno):0;
         }
@@ -306,10 +376,23 @@ CPP=r'''
         mem.access(r[6],8,true);
         if(r[5]>16*1024*1024)throw std::runtime_error("filesystem transfer exceeds native diagnostic budget");
         // The guest buffer may span separately mapped but adjacent regions.
-        std::vector<std::uint8_t> bytes(r[5]);
+        std::vector<std::uint8_t> bytes;
+        if(job)bytes=std::move(job->bytes);else bytes.resize(r[5]);
         if(writing && r[5])mem.transfer(r[4],bytes.data(),unsigned(r[5]),false);
-        ssize_t count;do{count=writing ? ::write(file.fd,bytes.data(),r[5]) : ::read(file.fd,bytes.data(),r[5]);}while(count<0 && errno==EINTR);
-        if(count<0)return NativeFilesystem::host_error(errno);
+        std::int64_t count=0;
+        if(writing){
+            do{count=::write(file.fd,bytes.data(),r[5]);}while(count<0 && errno==EINTR);
+            if(count<0)return NativeFilesystem::host_error(errno);
+        }else if(job){
+            if(job->error && !job->count)return NativeFilesystem::host_error(job->error);
+            count=job->count;
+        }else if(!native_fs_read_cached(file.fd,bytes,count)){
+            if(native_fs_parkable(s))native_fs_start(s,descriptor,[fd=file.fd,part=std::move(bytes),count](NativeFilesystem::Io& io) mutable{
+                io.bytes=std::move(part);io.count=count;native_fs_read_rest(fd,io);});
+            NativeFilesystem::Io rest;rest.bytes=std::move(bytes);rest.count=count;native_fs_read_rest(file.fd,rest);
+            if(rest.error && !rest.count)return NativeFilesystem::host_error(rest.error);
+            bytes=std::move(rest.bytes);count=rest.count;
+        }
         if(!writing && count)mem.transfer(r[4],bytes.data(),unsigned(count),true);
         mem.store(r[6],8,count);
         std::fprintf(stderr,"native fs %s fd=%u bytes=%lld\n",writing?"write":"read",std::uint32_t(r[3]),static_cast<long long>(count));return 0;

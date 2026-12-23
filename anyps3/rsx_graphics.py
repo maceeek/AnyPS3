@@ -327,10 +327,18 @@ void main(){C q[1];bool front=w[11]!=0u || gl_FrontFacing;
  // Each pass renders one sample (plane). The coverage pattern is implementation-defined (Vulkan/GL; RPCS3 emulates
  // it stochastically): derived ordered pattern, round(alpha*samples) samples on average via a 4x4 Bayer offset.
  {uint aa_=R(0x1d7cu),mode_=(R(0x208u)>>12u)&15u,n_=mode_==0u?1u:mode_==3u?2u:4u;
+  const uint bayer_[16]=uint[16](0u,8u,2u,10u,12u,4u,14u,6u,3u,11u,1u,9u,15u,7u,13u,5u);
+  float d_=(float(bayer_[(pixel.y&3u)*4u+(pixel.x&3u)])+.5)/16.;
+#ifdef RSX_SAMPLE_MASK
+  // True 2x MSAA (NativeVulkan::graphics_ms_*): one shading decides both planes, sample n = plane n.
+  uint mask_=(aa_>>16u)&3u;
+  if((aa_&16u)!=0u)for(uint s_=0u;s_<2u;++s_)if(!(clamp(c.a,0.,1.)*float(n_)>float(s_)+d_))mask_&=~(1u<<s_);
+  if(mask_==0u)discard;
+  gl_SampleMask[0]=int(mask_);}
+#else
   if((((aa_>>16u)>>plane)&1u)==0u)discard;
-  if((aa_&16u)!=0u){const uint bayer_[16]=uint[16](0u,8u,2u,10u,12u,4u,14u,6u,3u,11u,1u,9u,15u,7u,13u,5u);
-   float d_=(float(bayer_[(pixel.y&3u)*4u+(pixel.x&3u)])+.5)/16.;
-   if(!(clamp(c.a,0.,1.)*float(n_)>float(plane)+d_))discard;}}
+  if((aa_&16u)!=0u && !(clamp(c.a,0.,1.)*float(n_)>float(plane)+d_))discard;}
+#endif
 )GLSL";
     if(lines)source+=R"GLSL(
  bool hit=false,xmajor=abs(segment.z)>=abs(segment.w);uint width=uint(w[meta+4u]);
@@ -383,6 +391,7 @@ static std::shared_ptr<const std::string> fragment_source(const std::vector<FpIn
     static thread_local SourceCache<std::vector<unsigned>> cache;
     if(auto hit=cache.find(key)){::RsxPerfCounters::add(::RsxPerfCounters::src_fs_hits);last_key=key;last_source=hit;return hit;}
     ::RsxPerfCounters::add(::RsxPerfCounters::src_fs_misses);
+    anyps3_ft::Span ft_text(anyps3_ft::Mark,0x564b0104,0,100000);
     auto source=fragment_source_uncached(fp,r,count,textures,lines,failure,discard_state);if(!source)return {};
     if(rsx_layered_shaders().load(std::memory_order_relaxed)){const auto main=source->find("void main(){");
         if(main==std::string::npos || source->find("void main(){",main+1)!=std::string::npos)throw std::runtime_error("RSX layered fragment shader template mismatch");
@@ -698,8 +707,35 @@ struct Session {
         if(flights.size()>=flight_limit && spare_batches.empty())return;
         submit_async("draw_prefix");
     }
-    bool has_labels()const{if(!labels.empty())return true;for(const auto& f:flights)if(!f.labels.empty())return true;return false;}
-    template<class F> void each_label(F f)const{for(const auto& flight:flights)for(const auto& label:flight.labels)f(label);for(const auto& label:labels)f(label);}
+    // ---- Held flip (ANYPS3_RSX_FLIP_ASYNC) ----
+    // The RSX front end does not stop at a VSYNC flip: the display controller switches the scanout buffer at the first vblank at which
+    // the rendering that precedes the flip command is finished, while the FIFO goes on (RPCS3 RSXThread.cpp handle_emu_flip, PS3
+    // frame limit: async_flip_requested). The scanout copy is recorded in FIFO order; the presentation and the guest-visible flip
+    // completion (head status, flip label, event) happen at that vblank. One flip can be held; the next one waits for it.
+    struct HeldFlip {std::vector<Label> labels;std::uint64_t completion=0,requested_ns=0,tick=0;bool present=false;};
+    std::optional<HeldFlip> held;
+    std::uint64_t held_flips=0,held_late=0;
+    static std::uint64_t held_clock(){return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
+    bool held_complete()const{return held && (flights.empty() || flights.front().batch->completion>held->completion);}
+    std::uint64_t held_due()const{return state.rsx.vblank_epoch_ns+rsx_vblank_rate().tick_ns(held->tick);}
+    // Completes the held flip when its GPU prefix is retired and its vblank has come (force: teardown, after a full flush).
+    // Returns whether a flip is still held. Never waits.
+    bool held_poll(bool force=false){
+        if(!held)return false;
+        if(!flights.empty() && !held_complete())retire(false);
+        const auto now=held_clock();const auto tick=rsx_vblank_rate().ticks(now-state.rsx.vblank_epoch_ns);
+        if(!held_complete()){if(force)throw std::runtime_error("RSX held flip has no completed GPU prefix");
+            if(tick>=held->tick){held->tick=tick+1;++held_late;}   // this vblank passed while the frame was still rendering
+            return true;}
+        if(!force && tick<held->tick)return true;
+        auto flip=std::move(*held);held.reset();++held_flips;
+        if(flip.present)vk.graphics_present_held();
+        publish_labels(flip.labels);
+        if(anyps3_ft::enabled(anyps3_ft::FlipVsync))anyps3_ft::put(flip.requested_ns,anyps3_ft::FlipVsync,state.rsx.vblank_epoch_ns+rsx_vblank_rate().tick_ns(tick),held_clock()-flip.requested_ns,tick,0);
+        return false;
+    }
+    bool has_labels()const{if(!labels.empty() || held)return true;for(const auto& f:flights)if(!f.labels.empty())return true;return false;}
+    template<class F> void each_label(F f)const{for(const auto& flight:flights)for(const auto& label:flight.labels)f(label);for(const auto& label:labels)f(label);if(held)for(const auto& label:held->labels)f(label);}
     void validate_pending(NativeVulkan::GraphicsBatch& b,const std::vector<Pending>& work){
         for(const auto& p:work){unsigned status=0;std::memcpy(&status,static_cast<char*>(b.map)+p.status,4);
             if(status&16)throw std::runtime_error("RSX GPU VP indexed access/address conversion failed; no guest commit");
@@ -810,7 +846,20 @@ struct Session {
         if(fallback_stats().enabled){++fallback_stats().paths["label_deferred"];std::ostringstream detail;detail<<"address=0x"<<std::hex<<address<<" value=0x"<<value<<" pc=0x"<<state.pc;fallback_stats().detail("label_producer",detail.str());}
         return true;
     }
-    bool defer_flip(std::uint64_t address,std::uint64_t reports,unsigned id,unsigned queue,std::uint64_t event_name,std::uint64_t event_flags){
+    // Front-end semaphore release (NV406E 0x6c): the FIFO writes it when it reaches the command; unlike the NV4097 back-end releases it
+    // does not wait for preceding rendering (RPCS3 nv406e::semaphore_release). Every guest byte of the preceding commands was copied when
+    // they were decoded, and guest reads of rendered pixels stay guarded. False (deferred path) when an older queued write or a
+    // resident surface covers the word: program order decides there.
+    bool front_label(std::uint64_t address){
+        if(!observer_installed || previous_observer)return false;
+        GuestMemory::ObserverPause pause(state.memory);const auto mapping=state.memory.range(address,4,true);
+        if(mapping.parts.size()!=1)return false;
+        const auto* data=mapping.parts[0].data;
+        for(const auto& surface:surfaces)if(surface.overlaps(data,4))return false;
+        if(label_overlap(data,4) || guard.touches(data,4))return false;
+        invalidate_raw(data,4,"label_publish");return true;
+    }
+    bool defer_flip(std::uint64_t address,std::uint64_t reports,unsigned id,unsigned queue,std::uint64_t event_name,std::uint64_t event_flags,bool hold=false){
         if(!observer_installed || previous_observer || labels.size()>254)return false;
         GuestMemory::ObserverPause pause(state.memory);
         const auto driver=state.memory.range(address,24,true),report=state.memory.range(reports,16,true);
@@ -820,7 +869,10 @@ struct Session {
         for(const auto& surface:surfaces)if(surface.overlaps(driver.parts[0].data,24) || surface.overlaps(report.parts[0].data,16))return false;
         Label first{driver,address,id,24,false,false,false,0,{}};first.kind=1;
         Label second{report,reports,0,16,false,false,false,0,{}};second.kind=2;second.queue=queue;second.event_name=event_name;second.event_flags=event_flags;
-        labels.push_back(std::move(first));labels.push_back(std::move(second));watch_poll(driver.parts[0].data,24,true);watch_poll(report.parts[0].data,16,true);++ownership_revision;return true;
+        if(hold){if(held)throw std::runtime_error("RSX flip while an earlier flip is held");
+            held.emplace();held->labels.push_back(std::move(first));held->labels.push_back(std::move(second));held->completion=UINT64_MAX;}
+        else{labels.push_back(std::move(first));labels.push_back(std::move(second));}
+        watch_poll(driver.parts[0].data,24,true);watch_poll(report.parts[0].data,16,true);++ownership_revision;return true;
     }
     bool defer_report(std::uint64_t address,unsigned type,bool active,bool stats){
         if(!observer_installed || previous_observer)return false;
@@ -1354,6 +1406,10 @@ struct Session {
         for(auto& entry:raw_textures)if(!entry.dirty_inputs)raw_spans(entry,[&](const void* p,std::uint64_t n){watch_span(p,n,true);});
         refresh_surface_watches();
     }
+    // The merged read-only guard pages and distinct backings of all trusted raw textures at raw_membership (see leave_fifo).
+    // The owners add no lifetime: guard_backings pins the same set, and both are replaced at the next re-arm.
+    struct TextureGuard {std::uint64_t membership=0;std::vector<GuestMemory::HostGuard::Span> spans;std::vector<RawTexture::GuardOwner> owners;};
+    TextureGuard texture_guard;std::uint64_t texture_guard_builds=0;
     std::uint64_t reported_protection=0;
     void report_protection(){::RsxPerfCounters::add(::RsxPerfCounters::mprotect,guard.protection_calls-reported_protection);reported_protection=guard.protection_calls;}
     void leave_fifo(){
@@ -1402,9 +1458,21 @@ struct Session {
             for(const auto& span:surface.protection)guard.add_span(span);
         }
         each_label([&](const auto& label){pin(label.owner());if(!guard.add(label.identity(),label.size,*label.owner()))throw std::runtime_error("RSX deferred label backing changed");});
-        for(auto& entry:raw_textures)if(entry.trusted){if(entry.plan){for(const auto& owner:entry.guard_owners){pin(owner.owner);if(owner.data!=owner.owner->data() || owner.size!=owner.owner->size())throw std::runtime_error("RSX texture backing guard changed");}
-            for(const auto& span:entry.guarded)guard.add_readonly_span(span);}
-            else{pin(entry.owners[0]);if(!guard.add(entry.source,entry.size,*entry.owners[0],true))throw std::runtime_error("RSX texture backing guard changed");}}
+        // The retained textures' pages and backings are a function of the trusted entries, whose spans and owners change only
+        // with raw_membership. A FIFO exit that only moved surfaces or labels reuses them; every backing is still compared
+        // with its live storage, and a difference takes the full walk, which decides (and stops) exactly as before.
+        bool reuse_textures=texture_guard.membership==raw_membership;
+        if(reuse_textures)for(const auto& owner:texture_guard.owners)if(owner.data!=owner.owner->data() || owner.size!=owner.owner->size()){reuse_textures=false;break;}
+        if(!reuse_textures){
+            TextureGuard next;auto keep=[&](const std::shared_ptr<GuestBacking>& owner){
+                for(const auto& known:next.owners)if(known.owner==owner)return;
+                next.owners.push_back({owner,owner->data(),owner->size()});};
+            for(auto& entry:raw_textures)if(entry.trusted){if(entry.plan){for(const auto& owner:entry.guard_owners){keep(owner.owner);if(owner.data!=owner.owner->data() || owner.size!=owner.owner->size())throw std::runtime_error("RSX texture backing guard changed");}
+                for(const auto& span:entry.guarded)guard.add_readonly_span(span);}
+                else{keep(entry.owners[0]);if(!guard.add(entry.source,entry.size,*entry.owners[0],true))throw std::runtime_error("RSX texture backing guard changed");}}
+            next.spans=guard.readonly_spans;next.membership=raw_membership;texture_guard=std::move(next);++texture_guard_builds;
+        }else guard.readonly_spans=texture_guard.spans;
+        for(const auto& owner:texture_guard.owners)pin(owner.owner);
         if(static const bool trace=std::getenv("ANYPS3_RSX_GUARD_TRACE")!=nullptr;trace){
             std::vector<GuestMemory::HostGuard::Span> added,removed;
             GuestMemory::HostGuard::difference(guard.spans,guard.armed,[&](auto span){added.push_back(span);});
@@ -1556,18 +1624,70 @@ struct Session {
         if(!src || !dst || src->format!=dst->format || src->samples!=dst->samples || src->depth!=dst->depth || src->image->format!=dst->image->format)return false;
         vk.graphics_copy(*batch,src->image,dst->image);dirty_surface(*dst);return true;
     }
+    // A tiled 960x704 layout costs ~5 MiB and ~5 ms to compute; 64 MiB held 14 of them, fewer than one level uses.
+    static constexpr std::uint64_t layout_cache_limit=UINT64_C(256)<<20;
     void prepare_protection(Surface& surface){
         for(auto& cached:layout_cache)if(cached.same(surface.target,surface.width,surface.height,surface.samples,surface.format,surface.depth)){
             surface.protectable=cached.protectable;surface.protection=cached.protection;surface.physical=cached.physical;surface.readback=cached.readback;surface.exposed=cached.exposed;cached.last_use=++resource_clock;++layout_hits;return;}
         ++layout_misses;
-        struct Run {std::uint8_t* data;unsigned logical,size,guest_offset;};std::vector<Run> runs;
+        // ANYPS3_RSX_LAYOUT_TRACE=1: every computed layout, its cost and whether the index table served it.
+        static const bool trace=[]{const char* v=std::getenv("ANYPS3_RSX_LAYOUT_TRACE");return v && std::string(v)=="1";}();
+        const auto trace_start=trace?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+        struct Run {std::uint8_t* data;unsigned logical,size,guest_offset;};
+        // Work tables of a layout (up to ~12 MB for a two-sample picture), kept between calls: fresh pages cost as much as the work.
+        static thread_local std::vector<Run> runs,sorted;static thread_local std::vector<std::uint32_t> slots;runs.clear();
         surface.readback=std::make_shared<Surface::ReadbackPlan>();
         GuestMemory::HostGuard probe(false);surface.protectable=bool(surface.target.mapping);
         if(!surface.protectable)return;
         const auto& t=surface.target;const unsigned width=surface.width*(surface.samples>1?2:1),height=surface.height*(surface.samples==4?2:1);
         // Mapping a tile pins its entire allocation; only rendered bytes need
         // ownership. Do not require unrelated allocator-edge pages to be safe.
-        for(unsigned y=0;y<height;++y)for(unsigned byte=0;byte<width*t.bpp;){
+        auto claim=[&](const std::uint8_t* pointer,unsigned count,const GuestMemory::Range::Part& owner){
+            if(probe.add(pointer,count,*owner.owner))return;
+            const auto at=reinterpret_cast<std::uintptr_t>(pointer);
+            const auto page=GuestMemory::HostGuard::page_size(),base=reinterpret_cast<std::uintptr_t>(owner.owner->data());
+            const auto first=(base+page-1)&~(page-1),last=(base+owner.owner->size())&~(page-1);
+            const auto inside_first=std::max(at,first),inside_last=std::min(at+count,last);
+            if(inside_first<inside_last)probe.add_span({inside_first&~(page-1),(inside_last+page-1)&~(page-1)});
+            if(at<first)GuestMemory::HostGuard::merge_span(surface.exposed,{at,std::min(at+count,first)});
+            if(at+count>last)GuestMemory::HostGuard::merge_span(surface.exposed,{std::max(at,last),at+count});
+            if(fallback_stats().enabled){const auto page=std::uintptr_t(4096);fallback_stats().detail("unprotectable_backing",
+                "surface_offset="+std::to_string(t.offset)+" depth="+std::to_string(surface.depth)+" owner_size="+std::to_string(owner.owner->size())+" owner_mod_4k="+std::to_string(reinterpret_cast<std::uintptr_t>(owner.owner->data())%page)+" run_mod_4k="+std::to_string(at%page)+" run_bytes="+std::to_string(count));}
+        };
+        const bool single=t.mapping->parts.size()==1 && !t.mapping->parts[0].offset;bool ordered=false;
+        // A swizzle interleaves the coordinate bits, x lowest, so a pixel's place is a column part plus a row part and a picture of
+        // 16 or 32-bit pixels is one gapless block of words (a pair of neighbours in a row, or one pixel). The word table is filled
+        // directly: the game keeps placing shadow maps of new sizes at new addresses, and a million 2-byte runs took 10-22 ms.
+        if(single && t.swizzle_width==width && t.swizzle_height==height && (t.bpp==4 || (t.bpp==2 && width>1)) && std::uint64_t(width)*height*t.bpp<=t.mapping->parts[0].size){
+            const auto& part=t.mapping->parts[0];const unsigned step=4/t.bpp,bytes=width*height*t.bpp;auto& words=surface.readback->words;words.assign(bytes/4,UINT32_MAX);
+            slots.resize(width/step);for(unsigned x=0;x<slots.size();++x)slots[x]=t.address(x*step,0)/4;
+            bool complete=t.bpp==4 || t.address(1,0)==2;
+            for(unsigned y=0;complete && y<height;++y){const unsigned row=t.address(0,y)/4,logical=y*t.pitch;
+                for(unsigned x=0;x<slots.size();++x){const auto at=row+slots[x];if(at>=words.size() || words[at]!=UINT32_MAX){complete=false;break;}words[at]=logical+x*4;}}
+            if(complete){
+                const auto at=reinterpret_cast<std::uintptr_t>(part.data);surface.physical.push_back({at,at+bytes});claim(part.data,bytes,part);
+                surface.readback->runs.push_back({part.data,bytes,0,0});ordered=true;
+            }else words.clear();
+        }
+        // A tile permutes whole 32-byte groups, so in one contiguous mapping every group has a physical slot of its own: an index
+        // table yields the physical order of a 960x704 picture's 84480 runs without sorting them (5-9 ms per new layout before).
+        if(single && t.tile && !t.swizzle_width && !(t.tile->offset%32) && t.base_offset==t.tile->offset){
+            const auto& part=t.mapping->parts[0];slots.assign((std::size_t(part.size)+31)/32,0);ordered=true;
+            runs.reserve(std::size_t(height)*(width*t.bpp/32+2));
+            for(unsigned y=0;ordered && y<height;++y)for(unsigned byte=0;byte<width*t.bpp;){
+                const unsigned offset=t.address(byte/t.bpp,y,byte%t.bpp),n=std::min(width*t.bpp-byte,32-(t.offset+y*t.pitch+byte)%32);
+                if(std::uint64_t(offset)+n>part.size)throw std::runtime_error("RSX resident footprint outside mapping");
+                auto& slot=slots[offset/32];if(slot || offset%32+n>32){ordered=false;break;}
+                runs.push_back({part.data+offset,y*t.pitch+byte,n,offset});slot=runs.size();byte+=n;
+            }
+            if(ordered){sorted.clear();sorted.reserve(runs.size());
+                for(const auto slot:slots)if(slot){const auto& run=runs[slot-1];sorted.push_back(run);const auto at=reinterpret_cast<std::uintptr_t>(run.data);
+                    if(!surface.physical.empty() && surface.physical.back().end==at)surface.physical.back().end+=run.size;else surface.physical.push_back({at,at+run.size});}
+                runs.swap(sorted);
+                for(const auto& span:surface.physical)claim(reinterpret_cast<const std::uint8_t*>(span.begin),unsigned(span.end-span.begin),part);
+            }else runs.clear();
+        }
+        if(!ordered)for(unsigned y=0;y<height;++y)for(unsigned byte=0;byte<width*t.bpp;){
             const unsigned offset=t.address(byte/t.bpp,y,byte%t.bpp);
             unsigned n=width*t.bpp-byte;
             if(t.swizzle_width)n=std::min(n,std::min(t.bpp,4u));
@@ -1579,21 +1699,12 @@ struct Session {
                 if(!count || !owner)throw std::runtime_error("RSX resident footprint outside mapping");
                 const auto at=reinterpret_cast<std::uintptr_t>(pointer);surface.physical.push_back({at,at+count});
                 runs.push_back({const_cast<std::uint8_t*>(pointer),y*t.pitch+byte+done,count,offset+done});
-                if(!probe.add(pointer,count,*owner->owner)){
-                    const auto page=GuestMemory::HostGuard::page_size(),base=reinterpret_cast<std::uintptr_t>(owner->owner->data());
-                    const auto first=(base+page-1)&~(page-1),last=(base+owner->owner->size())&~(page-1);
-                    const auto inside_first=std::max(at,first),inside_last=std::min(at+count,last);
-                    if(inside_first<inside_last)probe.add_span({inside_first&~(page-1),(inside_last+page-1)&~(page-1)});
-                    if(at<first)GuestMemory::HostGuard::merge_span(surface.exposed,{at,std::min(at+count,first)});
-                    if(at+count>last)GuestMemory::HostGuard::merge_span(surface.exposed,{std::max(at,last),at+count});
-                    if(fallback_stats().enabled){const auto page=std::uintptr_t(4096);fallback_stats().detail("unprotectable_backing",
-                        "surface_offset="+std::to_string(t.offset)+" depth="+std::to_string(surface.depth)+" owner_size="+std::to_string(owner->owner->size())+" owner_mod_4k="+std::to_string(reinterpret_cast<std::uintptr_t>(owner->owner->data())%page)+" run_mod_4k="+std::to_string(at%page)+" run_bytes="+std::to_string(count));}
-                }
+                claim(pointer,count,*owner);
                 done+=count;
             }
             byte+=n;
         }
-        {auto& spans=surface.physical;std::sort(spans.begin(),spans.end(),[](const auto& a,const auto& b){return a.begin<b.begin;});
+        if(!ordered){auto& spans=surface.physical;std::sort(spans.begin(),spans.end(),[](const auto& a,const auto& b){return a.begin<b.begin;});
             unsigned n=0;for(const auto& span:spans){if(n && span.begin<=spans[n-1].end)spans[n-1].end=std::max(spans[n-1].end,span.end);else spans[n++]=span;}spans.resize(n);}
         if(probe.spans.empty())surface.protectable=false;
         if(surface.protectable){
@@ -1601,18 +1712,23 @@ struct Session {
             for(const auto& span:spans){if(!surface.protection.empty() && span.begin<=surface.protection.back().end)surface.protection.back().end=std::max(surface.protection.back().end,span.end);else surface.protection.push_back(span);}
         }
         probe.spans.clear();
-        std::sort(runs.begin(),runs.end(),[](const auto& a,const auto& b){return reinterpret_cast<std::uintptr_t>(a.data)<reinterpret_cast<std::uintptr_t>(b.data);});
+        if(!ordered)std::sort(runs.begin(),runs.end(),[](const auto& a,const auto& b){return reinterpret_cast<std::uintptr_t>(a.data)<reinterpret_cast<std::uintptr_t>(b.data);});
+        if(!runs.empty()){std::size_t words=0;for(const auto& run:runs)words+=(run.size+3)/4;surface.readback->words.reserve(words);}
         for(const auto& run:runs){
             auto& plan=*surface.readback;const unsigned offset=plan.words.size()*4;
             for(unsigned byte=0;byte<run.size;byte+=4)plan.words.push_back(run.logical+byte);
             if(!plan.runs.empty() && plan.runs.back().data+plan.runs.back().size==run.data && plan.runs.back().offset+plan.runs.back().size==offset && plan.runs.back().guest_offset+plan.runs.back().size==run.guest_offset)plan.runs.back().size+=run.size;
             else plan.runs.push_back({run.data,run.size,offset,run.guest_offset});
         }
+        if(trace)std::fprintf(stderr,"LAYOUT_MISS ns=%lld us=%.0f ordered=%d offset=%u base=%u pitch=%u bpp=%u %ux%u samples=%u format=%u depth=%d tile=%d tile_offset=%u bank=%u swizzle=%ux%u parts=%zu part=%u+%u cached=%zu\n",
+            (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(trace_start.time_since_epoch()).count(),std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-trace_start).count(),
+            int(ordered),t.offset,t.base_offset,t.pitch,t.bpp,surface.width,surface.height,surface.samples,surface.format,int(surface.depth),int(bool(t.tile)),t.tile?t.tile->offset:0,t.tile?t.tile->bank:0,
+            unsigned(t.swizzle_width),unsigned(t.swizzle_height),t.mapping->parts.size(),unsigned(t.mapping->parts[0].offset),unsigned(t.mapping->parts[0].size),layout_cache.size());
         auto cost=[](const Surface& e){return e.readback?e.readback->words.size()*4+e.readback->runs.size()*sizeof(Surface::CommitRun):0;};
         const auto new_bytes=cost(surface);auto total=[&]{std::uint64_t n=0;for(const auto& e:layout_cache)n+=cost(e);return n;};
-        while(!layout_cache.empty() && (layout_cache.size()>=64 || total()+new_bytes>64*1024*1024)){
+        while(!layout_cache.empty() && (layout_cache.size()>=256 || total()+new_bytes>layout_cache_limit)){
             auto old=std::min_element(layout_cache.begin(),layout_cache.end(),[](const auto& a,const auto& b){return a.last_use<b.last_use;});layout_cache.erase(old);}
-        if(new_bytes<=64*1024*1024){auto cached=surface;cached.image.reset();cached.last_use=++resource_clock;layout_cache.push_back(std::move(cached));}
+        if(new_bytes<=layout_cache_limit){auto cached=surface;cached.image.reset();cached.last_use=++resource_clock;layout_cache.push_back(std::move(cached));}
     }
     static std::shared_ptr<Surface::ReadbackPlan> clipped_plan(const Surface& surface,const std::vector<GuestMemory::HostGuard::Span>& spans){
         auto plan=std::make_shared<Surface::ReadbackPlan>();
@@ -1637,6 +1753,22 @@ struct Session {
             plan->runs.push_back({reinterpret_cast<std::uint8_t*>(first),count,offset,unsigned(run.guest_offset+delta)});
         }
         return plan;
+    }
+    // The same buffers alias each other every frame: clipped_plan(old,rest) is a pure function of the immutable source plan (held
+    // here, so its address stays its identity) and the exact spans. A hit also keeps the plan's device word table (gpu_words).
+    struct MergeRemainder {std::shared_ptr<Surface::ReadbackPlan> source;std::vector<GuestMemory::HostGuard::Span> rest;std::shared_ptr<Surface::ReadbackPlan> plan;std::uint64_t bytes;};
+    std::vector<MergeRemainder> merge_remainders;std::uint64_t merge_remainder_bytes=0,merge_remainder_hits=0;
+    static constexpr unsigned merge_remainder_entries=64;static constexpr std::uint64_t merge_remainder_limit=64*1024*1024;
+    std::shared_ptr<Surface::ReadbackPlan> merge_remainder(const Surface& old,const std::vector<GuestMemory::HostGuard::Span>& rest){
+        for(const auto& entry:merge_remainders)if(entry.source==old.readback && entry.rest.size()==rest.size() &&
+            std::equal(rest.begin(),rest.end(),entry.rest.begin(),[](const auto& a,const auto& b){return a.begin==b.begin && a.end==b.end;})){++merge_remainder_hits;return entry.plan;}
+        auto plan=clipped_plan(old,rest);
+        auto cost=[](const auto& p){return p->words.size()*8+p->runs.size()*sizeof(Surface::CommitRun);};   // words: host and device copy
+        const auto bytes=cost(old.readback)+cost(plan)+rest.size()*sizeof(rest[0]);
+        if(bytes>merge_remainder_limit)return plan;
+        while(!merge_remainders.empty() && (merge_remainders.size()>=merge_remainder_entries || merge_remainder_bytes+bytes>merge_remainder_limit)){
+            merge_remainder_bytes-=merge_remainders.front().bytes;merge_remainders.erase(merge_remainders.begin());}
+        merge_remainders.push_back({old.readback,rest,plan,bytes});merge_remainder_bytes+=bytes;return plan;
     }
     void enter_fifo(){
         GuestMemory::ObserverPause edge_reads(state.memory);
@@ -1724,6 +1856,7 @@ struct Session {
         std::vector<Surface> remainders;std::vector<std::shared_ptr<NativeVulkan::GraphicsImage>> replaced;
         std::vector<std::pair<std::shared_ptr<NativeVulkan::GraphicsImage>,VisualHistoryUse>> history;std::uint64_t history_texels=0;
         for(auto i:olds){auto& old=surfaces[i];replaced.push_back(old.image);
+            rebind_note("merge",&old,surface,int(format),discard);
             if(old.dirty){
                 if(!discard){
                 dirty=true;
@@ -1743,7 +1876,7 @@ struct Session {
                 }
                 std::vector<GuestMemory::HostGuard::Span> rest;
                 GuestMemory::HostGuard::difference(old.physical,surface.physical,[&](auto span){rest.push_back(span);});
-                if(!rest.empty()){Surface keep=old;keep.partial=true;keep.readback=clipped_plan(old,rest);keep.physical=rest;keep.protection.clear();
+                if(!rest.empty()){Surface keep=old;keep.partial=true;keep.readback=merge_remainder(old,rest);keep.physical=rest;keep.protection.clear();
                     const auto page=GuestMemory::HostGuard::page_size();
                     for(const auto& span:rest)GuestMemory::HostGuard::merge_span(keep.protection,{span.begin&~(page-1),(span.end+page-1)&~(page-1)});
                     keep.dirty=true;keep.last_use=++resource_clock;remainders.push_back(std::move(keep));}
@@ -1826,7 +1959,6 @@ struct Session {
         rtt_space(std::uint64_t(surface.width)*surface.height*(surface.samples+source_samples)*8);
         if(!discard && input->format==VK_FORMAT_R8G8B8A8_SRGB){auto raw=surface_image(VK_FORMAT_R8G8B8A8_UNORM,source->width,source->height,source_samples);vk.graphics_copy(*batch,input,raw);input=std::move(raw);}
         surface.image=surface_image(VK_FORMAT_R8G8B8A8_UNORM,surface.width,surface.height,surface.samples);
-        for(const auto& span:surface.physical)guard.release(reinterpret_cast<const void*>(span.begin),span.end-span.begin);
         ++ownership_revision;
         // Old overlap is intentionally stale on the host. Every covered byte
         // is replaced by the following bit-compatible GPU copy before use.
@@ -1834,6 +1966,10 @@ struct Session {
             vk.graphics_copy(*batch,background->image,surface.image);
             if(fallback_stats().enabled)++fallback_stats().paths["sample_grid_background_gpu"];
         }else if(!discard && source_samples<surface.samples){
+            // Only this branch reads the surface's host bytes. Everywhere else the pages stay armed: their bytes remain GPU
+            // property across the rebind (as in rebind_merge), a raw access still synchronizes, and the next leave_fifo arms the
+            // exact new set without unprotecting and protecting the same range once per rebind.
+            for(const auto& span:surface.physical)guard.release(reinterpret_cast<const void*>(span.begin),span.end-span.begin);
             const bool uploaded=upload_surface(surface);
             if(!uploaded){std::vector<std::uint8_t> background(std::uint64_t(surface.width)*surface.height*surface.samples*4);
                 busy=true;try{load_pixels(surface,background.data(),nullptr);busy=false;}catch(...){busy=false;throw;}
@@ -1904,6 +2040,24 @@ struct Session {
         if(fallback_stats().enabled)++fallback_stats().paths[discard?"surface_sample_grid_discard":"surface_sample_grid_gpu_copy"];
         return true;
     }
+    // Sample grid (ANYPS3_RENDER_SCALE_SAMPLE_GRID, default 1; needs scaled rendering with lazy native images). A guest that binds one
+    // single-sample buffer as a half-size 4-sample one (the cheap-particle trick: a fragment is shaded once and stored in four full-size
+    // pixels) alternates both views of the same bytes. Every sample of a pixel is one texel of the full-size buffer, so such a draw can be
+    // rasterized straight into the full-size surface with twice the raster ratio. Ownership does not change: no pack/unpack per switch, and
+    // each companion texel is covered at its own position. Returns whether every target is owned by such a surface now.
+    std::uint64_t grid_draws=0;
+    bool sample_grid(const std::array<Target,4>& colors,unsigned count,const Target& depth,unsigned width,unsigned height,unsigned format,unsigned depth_format){
+        static const bool on=rsx_switch("ANYPS3_RENDER_SCALE_SAMPLE_GRID",true);
+        if(!on || vk.graphics_render_scale<2 || !NativeVulkan::graphics_lazy_native())return false;
+        auto owned=[&](const Target& t,unsigned f,bool z){const auto candidates=surface_index.equal_range(surface_key(t));
+            for(auto it=candidates.first;it!=candidates.second;++it)if(it->second<surfaces.size()){const auto& s=surfaces[it->second];
+                if(!s.partial && s.same(t,width*2,height*2,1,f,z) && s.image && s.image->visual)return true;}
+            return false;};
+        bool any=false;
+        for(unsigned i=0;i<count;++i)if(colors[i].base){if(!owned(colors[i],format,false))return false;any=true;}
+        if(depth.base){if(!owned(depth,depth_format,true))return false;any=true;}
+        return any;
+    }
     Surface& bind(Target target,unsigned width,unsigned height,unsigned samples,unsigned format,bool depth,bool srgb=false,bool packed=false,bool discard=false){
         const auto f=depth?(format==1?VK_FORMAT_D16_UNORM:VK_FORMAT_D24_UNORM_S8_UINT):packed?VK_FORMAT_R32_UINT:color_format(format,srgb);
         const auto candidates=surface_index.equal_range(surface_key(target));
@@ -1912,6 +2066,7 @@ struct Session {
                 const auto old=surface.image->format;
                 const bool byte_compatible=(old==VK_FORMAT_R8G8B8A8_UNORM && f==VK_FORMAT_R8G8B8A8_SRGB) || (old==VK_FORMAT_R8G8B8A8_SRGB && f==VK_FORMAT_R8G8B8A8_UNORM);
                 if(!byte_compatible)continue;
+                rebind_note("srgb",&surface,surface,int(f),discard);
                 auto converted=surface_image(f,width,height,samples,depth);vk.graphics_copy(*batch,surface.image,converted);surface.image=std::move(converted);++surface.generation;
                 if(fallback_stats().enabled)++fallback_stats().paths["surface_compatible_alias_gpu_copy"];
             }
@@ -1985,6 +2140,11 @@ struct GeometryFallback {
     void* context=nullptr;void (*call)(void*)=nullptr;
     void operator()()const{if(!call)throw std::runtime_error("RSX device geometry needs its original materializer");call(context);}
 };
+// Every line of a span up to 16 KiB. In a random-span microbenchmark (3-11 KB out of 700 MiB) this took 20-30 % off prefetch plus
+// copy; only the first lines of each page (leaving the rest to the hardware prefetchers) gained 2-16 %. Bounded for huge spans.
+static void prefetch_span(const std::uint8_t* p,std::size_t size){
+    for(std::size_t at=0;at<size && at<16384;at+=64)__builtin_prefetch(p+at);
+}
 template<class Vertex> static bool prepared(Session& session,const std::vector<std::array<unsigned,3>>& indices,Vertex vertex,
         const std::vector<FpInst>& fp,const std::array<Texture,16>& supplied_textures,const std::array<Target,4>& supplied_colors,Target depth,
         unsigned width,unsigned height,unsigned x0,unsigned y0,unsigned x1,unsigned y1,bool point=false,const std::map<unsigned,LineGeometry>* lines=nullptr,const DeviceGeometry* device=nullptr,GeometryFallback materialize={}){
@@ -2034,7 +2194,11 @@ template<class Vertex> static bool prepared(Session& session,const std::vector<s
     // The 16-texture array is copied only where this draw can edit it: the attachment-alias path (materialize /
     // re-decode) and the feedback snapshots. Every other draw reads the caller's array.
     bool edit_textures=alias || color_feedback;
-    if(!edit_textures)for(const auto& texture:supplied_textures)if(texture.resident_image && texture.plan && texture.plan->gathered){edit_textures=true;break;}
+    // A gathered resident texture needs the copy only if a sampled image is some surface's own image: every edit below
+    // (feedback and sample-grid snapshots) starts from that equality. Views converted into images of their own never match.
+    if(!edit_textures)for(const auto& texture:supplied_textures)if(texture.resident_image && texture.plan && texture.plan->gathered){
+        for(const auto& sampled:supplied_textures)if(sampled.resident_image)for(const auto& surface:session.surfaces)if(surface.image==sampled.resident_image)edit_textures=true;
+        break;}
     // Heap copy only on the editing path: an empty std::optional of 16 Textures still cost ~500 instructions per draw.
     std::unique_ptr<std::array<Texture,16>> owned_textures;if(edit_textures)owned_textures=std::make_unique<std::array<Texture,16>>(supplied_textures);
     const auto& textures=edit_textures?*owned_textures:supplied_textures;
@@ -2072,6 +2236,9 @@ template<class Vertex> static bool prepared(Session& session,const std::vector<s
             vertex_groups[vertex_group_count]={e.address,e.span};e.group=vertex_group_count++;}
         for(unsigned g=0;g<vertex_group_count;++g)vertex_inputs[g].emplace(state.memory.range_translated(vertex_groups[g].address,vertex_groups[g].span));
         vertex_grouped=true;
+        // The spans are copied only after the draw state is built; static meshes are not in any cache by then. A prefetch is
+        // a hint, not an access: it reads no value, faults nowhere and orders nothing.
+        for(unsigned g=0;g<vertex_group_count;++g)for(const auto& part:vertex_inputs[g]->parts)prefetch_span(part.owner->coherent(part.data),part.size);
     };
     session.vertex_program.refresh(state.rsx);
     // Vertex fetches may depend on earlier primitives in this same draw.
@@ -2115,15 +2282,42 @@ template<class Vertex> static bool prepared(Session& session,const std::vector<s
         catch(...){session.allow_resident_textures=true;throw;}session.allow_resident_textures=true;}
     phase.next(HostStage::g_state);
     const bool packed=packed_color(r),srgb=!packed && r(0x1fec);
-    NativeVulkan::GraphicsState fixed;fixed.scale_visual=true;fixed.width=width;fixed.height=height;fixed.samples=samples;fixed.colors=count;fixed.color=packed?VK_FORMAT_R32_UINT:color_format(r(0x208)&31,srgb);
+    // Sample-grid draw (square 4-sample mode only: the texel centres are not the positions of the rotated one): no per-sample coverage control, no history or line/point emulation, no sampled image of its own targets.
+    bool grid=aa==4 && !alias && !point && !lines && !packed && !color_feedback &&
+        ((r.get(0x1d7c,0xffff0000)>>16)&15)==15 && !(r.get(0x1d7c,0xffff0000)&16) && session.sample_grid(colors,count,depth,width,height,r(0x208)&31,(r(0x208)>>5)&7);
+    // The full-size surface keeps its image here, so a texture that resolved to it (a gathered view of the frame) reads a copy taken
+    // before the draw. (On the converting path the new 4-sample image is a different one and the old image is that copy.)
+    if(grid && edit_textures)for(auto& texture:*owned_textures)if(texture.resident_image)for(const auto& surface:session.surfaces)if(surface.image==texture.resident_image){
+        bool feedback=false;const unsigned cf=r(0x208)&31,zf=(r(0x208)>>5)&7;
+        for(unsigned i=0;i<count;++i)feedback|=colors[i].base && surface.same(colors[i],width*2,height*2,1,cf,false);
+        feedback|=depth.base && surface.same(depth,width*2,height*2,1,zf,true);
+        if(!feedback)break;
+        session.rebind_note(surface.depth?"grid_snapshot_depth":"grid_snapshot_color",&surface,surface,int(surface.image->format),false);
+        const auto source=texture.resident_image;session.rtt_space(source->memory_bytes);auto snapshot=vk.graphics_image(*session.batch,source->format,source->width,source->height,source->layers,source->depth);
+        vk.graphics_copy(*session.batch,source,snapshot);for(auto& other:*owned_textures)if(other.resident_image==source)other.resident_image=snapshot;
+        attempt.path("sample_grid_feedback_snapshot");break;}
+    // A texture outside the editing path never resolves to an attachment of this draw (checked above); stay on planes if it does.
+    if(grid && !edit_textures)for(const auto& texture:textures)if(texture.resident_image)for(const auto& surface:session.surfaces)if(surface.image==texture.resident_image)
+        for(unsigned i=0;i<=count && grid;++i){const auto& t=i<count?colors[i]:depth;if(t.base && surface.same(t,width*2,height*2,1,i<count?r(0x208)&31:(r(0x208)>>5)&7,i==count))grid=false;}
+    if(grid)++session.grid_draws;
+    else if(samples==4 && session.rebind_stats()){
+        std::string why;auto say=[&](bool c,const char* t){if(c){why+=' ';why+=t;}};
+        say(alias,"alias");say(point||lines,"point/line");say(packed,"packed");say(color_feedback,"feedback");say(edit_textures,"edited_textures");say(((r.get(0x1d7c,0xffff0000)>>16)&15)!=15,"mask");say(r.get(0x1d7c,0xffff0000)&16,"a2c");
+        auto owner=[&](const Target& t,unsigned f,bool z){if(!t.base)return std::string(" none");std::string text;for(const auto& o:session.surfaces)if(o.target.base==t.base || o.target.offset==t.offset){char line[200];std::snprintf(line,sizeof(line)," {%ux%u s=%u f=%u d=%d partial=%d same2=%d same4=%d pitch=%u/%u tile=%d/%d parts=%zu/%zu base=%d}",o.width,o.height,o.samples,o.format,int(o.depth),int(o.partial),int(o.same(t,width*2,height*2,1,f,z)),int(o.same(t,width,height,4,f,z)),unsigned(o.target.pitch),unsigned(t.pitch),int(bool(o.target.tile)),int(bool(t.tile)),o.target.mapping?o.target.mapping->parts.size():0,t.mapping?t.mapping->parts.size():0,int(o.target.base==t.base));text+=line;}return text;};
+        ++session.rebind_notes["grid_reject"+why+" "+std::to_string(width)+"x"+std::to_string(height)+" n="+std::to_string(count)+" color"+(count?owner(colors[0],r(0x208)&31,false):std::string(" none"))+" depth"+owner(depth,(r(0x208)>>5)&7,true)];
+    }
+    const unsigned bind_width=grid?width*2:width,bind_height=grid?height*2:height,bind_samples=grid?1:samples;
+    NativeVulkan::GraphicsState fixed;fixed.scale_visual=true;fixed.width=width;fixed.height=height;fixed.samples=bind_samples;fixed.raster_grid=grid?2:1;fixed.colors=count;fixed.color=packed?VK_FORMAT_R32_UINT:color_format(r(0x208)&31,srgb);
     // A draw's occlusion count is consumed only by ZPASS reports (Pending::report, from 0x17cc). With lazy visibility a draw
     // with ZPASS counting off records no query: guest-visible reports and predicates are unchanged; only the host statistic
     // draw.pixels then excludes such draws.
     fixed.visibility=!rsx_lazy_visibility() || r(0x17cc)!=0;
-    // Plane-independent fragment work (visual MSAA, NativeVulkan::graphics_ms_*): 2 samples at the standard 2x positions, no
-    // 0x1d7c sample mask/alpha-to-coverage (the only per-plane fragment test, fragment_discard_state), no packed history
-    // (read per plane), no line/point coverage emulation.
-    {const unsigned control=r.get(0x1d7c,0xffff0000);fixed.ms_ok=!alias && !point && !lines && !packed && aa==3 && ((control>>16)&15)==15 && !(control&16);}
+    // Fragment work that one shading can do for both planes (visual MSAA, NativeVulkan::graphics_ms_*): 2 samples at the standard
+    // 2x positions, no packed history (read per plane), no line/point coverage emulation. The 0x1d7c sample mask and
+    // alpha-to-coverage, the only per-plane fragment test, become gl_SampleMask there. Drawing them plane by plane instead gave
+    // their depth other roundings (shifted geometry) than the object's next, equal-depth pass: single pixels of it were missing.
+    fixed.ms_ok=!alias && !point && !lines && !packed && aa==3;
+    fixed.ms_why=(alias?1u:0u)|(point||lines?2u:0u)|(packed?4u:0u)|(aa!=3?8u:0u);
     if(!alias && (count && !vk.graphics_format(fixed.color)))return attempt.reject("device_color_format");
     if(depth.base)fixed.depth=((r(0x208)>>5)&7)==1?VK_FORMAT_D16_UNORM:VK_FORMAT_D24_UNORM_S8_UINT;
     if(!alias && (fixed.depth!=VK_FORMAT_UNDEFINED && !vk.graphics_format(fixed.depth,true)))return attempt.reject("device_depth_format");
@@ -2363,9 +2557,9 @@ template<class Vertex> static bool prepared(Session& session,const std::vector<s
     if(session.batch->used+blob_bytes+visual_blob_bytes+32*1024*1024>session.batch->capacity || session.batch->visibility_count+samples>=1000 || session.batch->pipeline_pins.size()>=64)session.submit_async("batch_capacity");
     std::array<std::shared_ptr<NativeVulkan::GraphicsImage>,4> images{};std::shared_ptr<NativeVulkan::GraphicsImage> z;
     phase.next(HostStage::g_bind);
-    for(unsigned i=0;i<count;++i)images[i]=colors[i].base?session.bind(colors[i],width,height,samples,format,false,srgb,packed).image:session.history_image(fixed.color,width,height,samples,4+i);
-    if(depth.base)z=session.bind(depth,width,height,samples,(r(0x208)>>5)&7,true).image;
-    const std::array<std::array<float,2>,4> positions=aa==3?std::array<std::array<float,2>,4>{{{.75f,.75f},{.25f,.25f},{0,0},{0,0}}}:
+    for(unsigned i=0;i<count;++i)images[i]=colors[i].base?session.bind(colors[i],bind_width,bind_height,bind_samples,format,false,srgb,packed).image:session.history_image(fixed.color,bind_width,bind_height,bind_samples,4+i);
+    if(depth.base)z=session.bind(depth,bind_width,bind_height,bind_samples,(r(0x208)>>5)&7,true).image;
+    const std::array<std::array<float,2>,4> positions=grid?std::array<std::array<float,2>,4>{{{.5f,.5f},{0,0},{0,0},{0,0}}}:aa==3?std::array<std::array<float,2>,4>{{{.75f,.75f},{.25f,.25f},{0,0},{0,0}}}:
         aa==4?std::array<std::array<float,2>,4>{{{.25f,.25f},{.75f,.25f},{.25f,.75f},{.75f,.75f}}}:
         aa==5?std::array<std::array<float,2>,4>{{{.375f,.125f},{.875f,.375f},{.125f,.625f},{.625f,.875f}}}:
         std::array<std::array<float,2>,4>{{{.5f,.5f},{0,0},{0,0},{0,0}}};

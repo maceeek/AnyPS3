@@ -28,6 +28,7 @@ import json
 import os
 import re
 
+from .spu_entries import entry_leaders
 from .errors import AnyPS3Error
 from .spu_interp import Expr
 from . import spu_simd
@@ -589,7 +590,7 @@ def collect_sources(images, overlays):
     return [s for s in sources if len(s[1]) >= 4]
 
 
-def generate_blocks(images, overlays, lift_parts):
+def generate_blocks(images, overlays, lift_parts, entry_digests=frozenset()):
     """Return ([(name, native function text)], dispatch C++ for program.cpp)."""
     functions = []
     ranges = []
@@ -620,7 +621,8 @@ def generate_blocks(images, overlays, lift_parts):
     for (base, payload, insns), targets in zip(sources, own_targets):
         inside = lambda x: base <= x < base + len(payload)
         leaders = (source_leaders(insns) | targets | {x for x in foreign if inside(x)}
-                   | {x for x in address_taken(insns) if inside(x)} | {x for x in entries if inside(x)})
+                   | {x for x in address_taken(insns) if inside(x)} | {x for x in entries if inside(x)}
+                   | entry_leaders(base, payload, entry_digests))
         for at in range(0, len(payload), 4 * MAX_FUNCTION):
             data = payload[at:at + 4 * MAX_FUNCTION]
             key = (base + at, data)

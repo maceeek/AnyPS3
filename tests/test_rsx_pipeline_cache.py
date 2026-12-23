@@ -178,13 +178,14 @@ static void resident_working_set(){
  const auto third=cache.texture(std::vector<unsigned>(32,3));cache.finish();vk.resident_download(*arena,third,1);cache.finish();assert(vk.resident_read(*arena,third,1)[0]==3);
  std::puts("PASS current draw working set pinned, later LRU allocation reuses completed storage");
 }
-static void raw_lru(unsigned keys){
+static void raw_lru(unsigned extra){
+ const unsigned keys=rsxgraphics::Session::texture_cache_entries+extra; // more keys than entries
  PpuState s;setup_draw(s,8,8,32,false);texture_fp(s);auto& R=s.rsx.registers;R[0x1a18]=0x00010001;R[0x1840]=4;
  s.memory.regions[1].bytes->resize(32*1024*1024);s.rsx.local_size=32*1024*1024;
  for(unsigned i=0;i<keys;++i)s.memory.store(0xc0004000+i*64,4,i%2?0xff00ff00:0xffff0000);
  s.rsx.renderer=std::make_unique<NativeVulkan>();rsxgraphics::Session session(*s.rsx.renderer,s);s.rsx.graphics_session=&session;session.observe();setenv("ANYPS3_RSX_BACKEND","gpu",1);
  for(unsigned i=0;i<keys+1;++i){unsigned key=i==keys?0:i;R[0x1a00]=0x4000+key*64;repeat_draw(s);
-  assert(session.raw_textures.size()<=512 && session.raw_bytes<=UINT64_C(512)*1024*1024);if(i%32==31 || i==keys){session.flush();assert(near_argb(s.memory.load(0xc0100000,4),key%2?0xff00ff00:0xffff0000));}}
+  assert(session.raw_textures.size()<=session.texture_cache_entries && session.raw_bytes<=session.raw_cache_limit);if(i%32==31 || i==keys){session.flush();assert(near_argb(s.memory.load(0xc0100000,4),key%2?0xff00ff00:0xffff0000));}}
  assert(session.raw_evictions>0);std::printf("PASS bounded %u raw texture keys, evictions=%llu\n",keys,(unsigned long long)session.raw_evictions);s.rsx.graphics_session=nullptr;
 }
 // fix7-stutter: one session writing `keys` distinct SPIR-V files keeps the cache directory within ANYPS3_RSX_DISK_CACHE_FILES /
@@ -207,13 +208,21 @@ static void disk_bound(unsigned keys){
  std::uint64_t files=0,bytes=0;census(files,bytes);
  std::printf("PASS disk bound %u keys files=%llu peak_files=%llu peak_bytes=%llu compiles=%llu\n",keys,(unsigned long long)files,(unsigned long long)peak_files,(unsigned long long)peak_bytes,(unsigned long long)vk.compile_stats.spirv_compiles);
 }
+static void preload(std::uint64_t files,std::uint64_t bytes){
+ NativeVulkan vk;const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+ while(vk.shader_cache_preloaded().first<files && std::chrono::steady_clock::now()<deadline)std::this_thread::sleep_for(std::chrono::milliseconds(2));
+ std::this_thread::sleep_for(std::chrono::milliseconds(100));   // nothing beyond the expected files may follow
+ const auto got=vk.shader_cache_preloaded();if(got.first!=files || got.second!=bytes)throw std::runtime_error("preloaded files="+std::to_string(got.first)+" bytes="+std::to_string(got.second));
+ std::puts("PASS shader cache preload");
+}
 int main(int argc,char** argv){try{
+ if(argc>1 && std::string(argv[1])=="preload"){preload(std::stoull(argv[2]),std::stoull(argv[3]));return 0;}
  if(argc>1 && std::string(argv[1])=="version13")version13(argc>2 && std::string(argv[2])=="warm");
  else if(argc>1 && std::string(argv[1])=="disk_bound")disk_bound(std::stoul(argv[2]));
  else if(argc>1 && std::string(argv[1])=="persist")persist(std::stoul(argv[2]));
  else if(argc>1 && std::string(argv[1])=="save_retry")save_retry();
  else if(argc>1 && std::string(argv[1])=="working_set")default_working_set(argc>2?std::stoul(argv[2]):300);
- else if(argc>1 && std::string(argv[1])=="stress"){bounded(argc>2?std::stoul(argv[2]):1100);raw_lru(1100);compute_lru(1100);resident_working_set();}
+ else if(argc>1 && std::string(argv[1])=="stress"){bounded(argc>2?std::stoul(argv[2]):1100);raw_lru(76);compute_lru(1100);resident_working_set();}
  else if(argc>1 && std::string(argv[1])=="stencil")stencil_oracle();
  else stable_and_disk(argc>1 && (std::string(argv[1])=="warm" || std::string(argv[1])=="reject"),argc>1 && std::string(argv[1])=="reject");
  for(const auto& p:NativeVulkan::resource_stats().kinds)assert(p.second.objects.empty());
@@ -246,6 +255,26 @@ class PipelineCacheTests(unittest.TestCase):
             run()
             self.assertIn('spirv_compiles=0 disk_hits=3', run('warm'))
             original_root = env['ANYPS3_CACHE_ROOT']
+            # The helper reads every shader file ahead (not the pipeline cache), newest first within its byte limit, and 0 disables it.
+            shaders = sorted((root / 'cache/vk').glob('spv-*.bin'))
+            self.assertEqual(len(shaders), 3)
+            run('preload', '3', str(sum(p.stat().st_size for p in shaders)))
+            sized = root / 'preload/vk'
+            sized.mkdir(parents=True)
+            for name, size, age in (('spv-old.bin', 600000, 1000), ('spv-new.bin', 700000, 2000), ('other.bin', 5000, 3000)):
+                (sized / name).write_bytes(b'x' * size)
+                os.utime(sized / name, (age, age))
+            env.update(ANYPS3_CACHE_ROOT=str(root / 'preload'), ANYPS3_RSX_DISK_CACHE_PRELOAD_MB='1')
+            run('preload', '1', '700000')
+            env['ANYPS3_RSX_DISK_CACHE_PRELOAD_MB'] = '0'
+            run('preload', '0', '0')
+            # A used file is still marked as recently used (the eviction order), also when the process ends right after the read.
+            for p in shaders:
+                os.utime(p, (1000, 1000))
+            env['ANYPS3_CACHE_ROOT'] = original_root
+            run('warm')
+            self.assertTrue(all(p.stat().st_mtime > 1e9 for p in shaders))
+            del env['ANYPS3_RSX_DISK_CACHE_PRELOAD_MB']
             env['ANYPS3_CACHE_ROOT'] = str(root / 'version13')
             self.assertIn('cold compiled once', run('version13'))
             spv_file = next((root / 'version13/vk').glob('spv-*.bin'))
@@ -279,7 +308,7 @@ class PipelineCacheTests(unittest.TestCase):
                 p.write_bytes(b'broken cache')
             self.assertIn('spirv_compiles=3', run())
             self.assertIn('fixed stencil oracles', run('stencil'))
-            self.assertIn('1100 raw texture keys', run('stress'))
+            self.assertIn('2124 raw texture keys, evictions=77', run('stress'))
             self.assertLessEqual(len(list((root / 'cache/vk').glob('*.bin'))), 32768)
             # fix7-stutter: the default bound keeps more than the old 1024 files of one session; an explicit file or byte bound holds
             # after every write of one process (the running totals, not only the first scan).

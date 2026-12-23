@@ -10,6 +10,7 @@ them green. They hold for the scalar consumer in rsx.py.
 * reads_stay_in_published_tail_: with the ring wrapped (GET behind the wrap jump, PUT already at the ring start) and in the
   plain case (GET < PUT), an observer on the guest memory records every read; none may touch the unpublished intervals
   (the free area between PUT and GET, the bytes behind the wrap jump, and the bytes at and after PUT).
+* completion_is_visible_after_get_: a semaphore/reference value appears only after GET has moved past its packet.
 """
 import os
 from pathlib import Path
@@ -91,7 +92,29 @@ static void reads_stay_in_published_tail_(bool wrapped){
  if(reg(s,0x1a00)!=1 || reg(s,0x1a04)!=2 || reg(s,0x1a08)!=3)throw std::runtime_error("published packets were not executed");
  std::printf("PASS the consumer reads only published bytes (%s ring, %zu reads observed)\n",wrapped?"wrapped":"linear",log.reads.size());
 }
-int main(){try{next_header_and_payload_rewritten_();reads_stay_in_published_tail_(false);reads_stay_in_published_tail_(true);}catch(const std::exception& e){std::fprintf(stderr,"FAIL %s\n",e.what());return 1;}}
+// The game's finish reads GET once when its label appears and then waits until PUT equals that value. So at the instant a completion
+// becomes visible (release 0x6c, back-end releases 0x1d70/0x1d74, reference 0x50) GET is already behind its packet. A release that
+// stops leaves GET on its own packet.
+static void completion_is_visible_after_get_(){
+ PpuState s;setup_fifo(s);auto& m=s.memory;auto& gpu=s.rsx;gpu.device=0x70000000;const unsigned area=0x2000;
+ put(s,BASE,{(1u<<18)|0x60,0x56616660,(1u<<18)|0x64,area,(1u<<18)|0x6c,0xa1,          // release packet at +0x10
+             (1u<<18)|0x1a4,0x56616660,(1u<<18)|0x1d6c,area+0x10,(1u<<18)|0x1d70,0xb1,   // back-end write release at +0x28
+             (1u<<18)|0x1d74,0xc1,(1u<<18)|0x50,0xd1});                                  // texture-read release +0x30, reference +0x38
+ const std::uint32_t put_at=BASE+0x40;m.store(gpu.dma+0x44,4,BASE);m.store(gpu.dma+0x40,4,put_at);
+ const auto label=host(s,area),back=host(s,area+0x10),get=host(s,0x8044),reference=host(s,0x8048);
+ std::vector<std::pair<std::uintptr_t,std::uint32_t>> seen;
+ s.memory.host_access_observer=[&](const void* p,std::uint64_t,bool write){const auto at=reinterpret_cast<std::uintptr_t>(p);
+  if(write && (at==label || at==back || at==reference)){const auto* b=reinterpret_cast<const std::uint8_t*>(get);seen.push_back({at,(std::uint32_t(b[0])<<24)|(std::uint32_t(b[1])<<16)|(std::uint32_t(b[2])<<8)|b[3]});}};
+ assert(rsx_run_impl(s,64));s.memory.host_access_observer=nullptr;
+ const std::vector<std::pair<std::uintptr_t,std::uint32_t>> expected={{label,BASE+0x18},{back,BASE+0x30},{back,BASE+0x38},{reference,BASE+0x40}};
+ if(seen!=expected){std::string text;for(const auto& v:seen)text+=" "+std::to_string(v.second-BASE);throw std::runtime_error("GET at the visible completions:"+text);}
+ assert(m.load(gpu.dma+0x44,4)==put_at);
+ put(s,put_at,{(1u<<18)|0x1d6c,area+4,(1u<<18)|0x1d70,1});m.store(gpu.dma+0x40,4,put_at+16);   // unaligned back-end offset: explicit stop
+ bool stopped=false;try{rsx_run_impl(s,64);}catch(const std::exception&){stopped=true;}
+ assert(stopped && m.load(gpu.dma+0x44,4)==put_at+8);
+ std::puts("PASS a completion becomes visible only after GET has left its packet");
+}
+int main(){try{completion_is_visible_after_get_();next_header_and_payload_rewritten_();reads_stay_in_published_tail_(false);reads_stay_in_published_tail_(true);}catch(const std::exception& e){std::fprintf(stderr,"FAIL %s\n",e.what());return 1;}}
 '''
 
 
@@ -111,7 +134,7 @@ class RsxFifoContractTests(unittest.TestCase):
             env = dict(os.environ, ANYPS3_VK_DEVICE='lavapipe', VK_DRIVER_FILES='/usr/share/vulkan/icd.d/lvp_icd.json')
             result = subprocess.run([str(root / 'test')], env=env, capture_output=True, text=True, timeout=300)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(result.stdout.count('PASS '), 3, result.stdout)
+            self.assertEqual(result.stdout.count('PASS '), 4, result.stdout)
 
 
 if __name__ == '__main__':

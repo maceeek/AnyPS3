@@ -1,6 +1,17 @@
 # Handoff to the next instance
 
-## State after HIRES9-PC — 2026-11-09 (PC)
+## State after HIRES10 — 2026-12-23 (PC)
+
+- **1440p walk:** build 1068 **59.43 / 59.54 FPS** (99.5–99.6 % one-vblank) on the original route, so the 59.7 mean is missed; 59.73 / 59.72 on a lighter platform route. Read [CURRENT.md](CURRENT.md) and the [HIRES10 record](experiments/2026-12-23-hires10.md).
+- **The user ended the goal run** because they need the PC. Do not start builds or walks without asking.
+- **Branch:** `claude/hires10`, base `074dc33` (`claude/hires9-pc`), pushed on request. Not merged; `main` is protected.
+- **Builds/runs:** 1038–1068 in `local/ratchet`; scripts and logs in `local/ratchet/work/hires10/`. Baselines: 1067, 1068.
+- **Not done:** the full test suite on the final state (only targeted tests, listed in the record), a 720p walk, the 1080p option.
+- **Manager UI:** reworked on its own branch `claude/manager-ux`, on top of this one (worktree `local/ratchet/work/manager-ux/tree`; audit and
+  screenshots beside it).
+- **First next action:** run the full suite, then follow the plan in CURRENT.
+
+## State after HIRES9-PC — 2026-11-09 (historical)
 
 - **Goal not reached.** 1440p walk: build 1037 **43.08 / 43.22 FPS** (65–66 % one-vblank); 720p walk 52.31 / 53.21 FPS. Read
   [CURRENT.md](CURRENT.md) (results table, switch table, the new ordered plan) and the

@@ -75,7 +75,7 @@ class PpuFastCodegen(unittest.TestCase):
         image = make_image(segments + [(0x40000, 6, struct.pack('>II', 0x10000, 0))], entry=0x40000)
         translated = compile_program(image, process_entry=True, extra_entries=tuple(CODE))
         source = translated.cpp().replace('int main(int argc, char** argv)', 'int original_main(int argc, char** argv)')
-        self.assertIn('ppu_try_load<8>(state,ppu_a,ppu_v)', source)
+        self.assertIn('ppu_page_load<8>(state,ppu_a,ppu_v)', source)
         self.assertNotIn('state.memory.load(ea', source.split('void anyps3_entry')[0].split('void page_')[-1])
         payload = ','.join(str(b) for b in data())
         code = ','.join(str(b) for b in segments[0][2])
@@ -128,8 +128,8 @@ static void check(bool parallel){
 int main(){check(false);check(true);std::puts("ok");}
 '''
         # Default ISA (volatile load/store plus byte swap) and, where the host
-        # has it, MOVBE (the -march=native / x86-64-v3 inline form).
-        for flags in ([], *([['-mmovbe']] if host_has_movbe() else [])):
+        # has it, MOVBE (inline form) and MOVBE with AVX (shared access stubs).
+        for flags in ([], *([['-mmovbe'], ['-mmovbe', '-mavx']] if host_has_movbe() else [])):
             with self.subTest(flags=flags), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / 'test.cpp').write_text(source)

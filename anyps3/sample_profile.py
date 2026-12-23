@@ -32,6 +32,8 @@ TYPES = r'''
 #include <stdexcept>
 #include <chrono>
 #include <limits>
+#include <algorithm>
+#include <link.h>
 
 namespace anyps3_sample {
 enum class Role : std::uint32_t { Ppu=1, Rsx=2, Spu=3 };
@@ -56,6 +58,9 @@ struct Slot {
     const std::uint64_t* steps=nullptr;
     std::uintptr_t stack_low=0,stack_high=0;
     bool frames=false;
+    // ANYPS3_SAMPLE_PROFILE_SCAN=1 (builds without frame pointers, sleeping threads): addresses[1..] are the first words of the
+    // interrupted stack that point into the program's own code, innermost first. Stale words are possible, so this is a hint.
+    bool scan=false;std::uintptr_t code_low=0,code_high=0;
     // PPU role, ANYPS3_SAMPLE_PROFILE_GUEST_STACK=1: addresses[1..] carry guest LR and the PPC64 back-chain return
     // addresses (read through process_vm_readv, which fails with EFAULT instead of faulting in the handler).
     const std::uint64_t* guest_lr=nullptr;const std::uint64_t* guest_r1=nullptr;const std::uint8_t* const* guest_base=nullptr;
@@ -94,7 +99,7 @@ inline void handler(int, siginfo_t* info, void* context) noexcept {
     r.guest_steps=slot->steps?__atomic_load_n(slot->steps,__ATOMIC_RELAXED):0;
     r.guest_pc=slot->pc?__atomic_load_n(slot->pc,__ATOMIC_RELAXED):0;
     r.guest_tid=slot->guest_tid?__atomic_load_n(slot->guest_tid,__ATOMIC_RELAXED):0;
-    r.flags=(slot->pc?1u:0u)|((slot->frames||slot->guest_stack)?2u:0u);
+    r.flags=(slot->pc?1u:0u)|((slot->frames||slot->guest_stack||slot->scan)?2u:0u);
     const auto& g=static_cast<ucontext_t*>(context)->uc_mcontext.gregs;
     r.addresses[0]=std::uint64_t(g[REG_RIP]);r.depth=1;
     for(unsigned i=1;i<8;++i)r.addresses[i]=0;
@@ -116,6 +121,12 @@ inline void handler(int, siginfo_t* info, void* context) noexcept {
             std::uint64_t parent=0,ret=0;
             if(!be64(frame,parent) || parent<=frame || parent-frame>0x100000 || !be64(parent+16,ret) || !ret)break;
             r.addresses[r.depth++]=ret;frame=parent;
+        }
+    }else if(slot->scan && sp>=slot->stack_low && sp<slot->stack_high){
+        const auto end=std::min<std::uintptr_t>(slot->stack_high,sp+16384);
+        for(auto at=(sp+7)&~std::uintptr_t(7);at+8<=end && r.depth<(slot->stamp?7u:8u);at+=8){
+            const auto word=__atomic_load_n(reinterpret_cast<const std::uintptr_t*>(at),__ATOMIC_RELAXED);
+            if(word>slot->code_low && word<slot->code_high)r.addresses[r.depth++]=word;
         }
     }else if(slot->frames && sp>=slot->stack_low && sp<slot->stack_high){
         auto lower=sp;
@@ -159,7 +170,7 @@ inline unsigned setting(const char* name,unsigned fallback,unsigned low,unsigned
     return unsigned(n);
 }
 struct Config {
-    bool enabled=false,frames=false,stopping=false;
+    bool enabled=false,frames=false,scan=false,stopping=false;
     unsigned roles=14,period_us=200,flush_ms=100,capacity=8192,wall_roles=0;bool guest_stack=false,stamp_all=false;
     int signo=0;std::string directory;
     std::mutex mutex;std::condition_variable changed;
@@ -173,7 +184,7 @@ struct Config {
         directory=dir;period_us=setting("ANYPS3_SAMPLE_PROFILE_US",200,50,1000000);
         flush_ms=setting("ANYPS3_SAMPLE_PROFILE_FLUSH_MS",100,10,5000);
         capacity=setting("ANYPS3_SAMPLE_PROFILE_CAPACITY",8192,16,1048576);
-        frames=setting("ANYPS3_SAMPLE_PROFILE_FRAMES",0,0,1)!=0;
+        frames=setting("ANYPS3_SAMPLE_PROFILE_FRAMES",0,0,1)!=0;scan=setting("ANYPS3_SAMPLE_PROFILE_SCAN",0,0,1)!=0;
         if(const char* value=std::getenv("ANYPS3_SAMPLE_PROFILE_ROLES")){
             roles=0;std::string text=value;std::size_t start=0;
             for(;;){auto end=text.find(',',start);auto role=text.substr(start,end-start);
@@ -275,7 +286,13 @@ public:
             fresh->pc=pc;fresh->guest_tid=tid;fresh->steps=steps;fresh->frames=cfg.frames;
             if(cfg.guest_stack && role==Role::Ppu && guest_lr && guest_r1 && guest_base){
                 fresh->guest_lr=guest_lr;fresh->guest_r1=guest_r1;fresh->guest_base=guest_base;fresh->guest_stack=true;fresh->frames=false;}
-            if(fresh->frames){pthread_attr_t attr;const int a=::pthread_getattr_np(::pthread_self(),&attr);
+            fresh->scan=cfg.scan && !fresh->guest_stack;
+            if(fresh->scan)::dl_iterate_phdr([](struct dl_phdr_info* info,std::size_t,void* out){auto& s=*static_cast<Slot*>(out);
+                for(unsigned i=0;i<info->dlpi_phnum;++i){const auto& p=info->dlpi_phdr[i];if(p.p_type!=PT_LOAD || !(p.p_flags&PF_X))continue;
+                    const auto low=std::uintptr_t(info->dlpi_addr+p.p_vaddr),high=low+std::uintptr_t(p.p_memsz);
+                    s.code_low=s.code_low?std::min(s.code_low,low):low;s.code_high=std::max(s.code_high,high);}
+                return 1;},fresh.get());   // the program itself is the first object
+            if(fresh->frames || fresh->scan){pthread_attr_t attr;const int a=::pthread_getattr_np(::pthread_self(),&attr);
                 if(a){errno=a;throw error("get stack attributes");}
                 void* base=nullptr;std::size_t size=0;const int b=::pthread_attr_getstack(&attr,&base,&size);::pthread_attr_destroy(&attr);
                 if(b || size<16){errno=b;throw error("get stack bounds");}

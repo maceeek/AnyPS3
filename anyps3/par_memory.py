@@ -60,7 +60,8 @@ TYPES = RESERVATION_WAIT_TYPES + r'''
             explicit BackingState(std::shared_ptr<GuestBacking> b):bytes(std::move(b)),versions((bytes->size()+127)/128,0),tracked(new std::atomic<bool>[versions.size()]{}){}
         };
         struct Mapping {Region region;std::shared_ptr<BackingState> state;};
-        struct Snapshot {std::uint64_t epoch;std::vector<Mapping> maps;};
+        // spans[i]: guest [first,last) of maps[i] at publication, contiguous, so that a search reads no mapping it does not select.
+        struct Snapshot {std::uint64_t epoch;std::vector<Mapping> maps;std::vector<std::pair<std::uint64_t,std::uint64_t>> spans;};
         std::unique_ptr<Snapshot> snapshot;
         struct alignas(64) LineMutex {
             std::atomic_flag held=ATOMIC_FLAG_INIT;
@@ -191,6 +192,7 @@ TYPES = RESERVATION_WAIT_TYPES + r'''
         }
     }
     [[gnu::noinline]] void wait_reader_gate(){
+        anyps3_ft::Span ft(anyps3_ft::Mark,0x564b0101,0,100000);
         std::unique_lock<std::mutex> lock(parallel->admission_mutex);
         ++parallel->admission_waiters;
         parallel->admission_changed.wait(lock,[&]{return !parallel->exclusive.load(std::memory_order_seq_cst);});
@@ -277,8 +279,8 @@ TYPES = RESERVATION_WAIT_TYPES + r'''
         suspend_scalar_batch(local);
         if(local.slot<parallel->readers.size()){parallel->readers[local.slot].used.store(false,std::memory_order_release);local.slot=UINT32_MAX;}}
     struct RawPermit {
-        GuestMemory& memory;bool active=false;
-        explicit RawPermit(GuestMemory& m):memory(m){if(!m.concurrent())return;
+        GuestMemory& memory;bool active=false;std::uint64_t held_from=0,holder=0;
+        [[gnu::noinline]] explicit RawPermit(GuestMemory& m):memory(m){if(!m.concurrent())return;
             if(!m.memory_owner() && !m.renderer_owner())throw std::runtime_error("foreign raw guest permit");
             auto& local=m.local_state();m.suspend_scalar_batch(local);if(local.leases)throw std::runtime_error("raw guest permit inside reader lease");
             // A legacy service excludes CPU byte readers, not the FIFO owner
@@ -305,14 +307,17 @@ TYPES = RESERVATION_WAIT_TYPES + r'''
                         m.parallel->readers[i].page.load(std::memory_order_seq_cst)!=UINTPTR_MAX)return false;
                     return true;
                 };
+                if(anyps3_ft::enabled(anyps3_ft::Mark)){held_from=anyps3_ft::now();holder=ANYPS3_FT_CALLER();}
                 if(!quiet()){
+                    anyps3_ft::Span ft(anyps3_ft::Mark,0x564b0103,holder,100000);
                     std::unique_lock<std::mutex> lock(m.parallel->admission_mutex);++m.parallel->admission_waiters;
                     m.parallel->admission_changed.wait(lock,quiet);--m.parallel->admission_waiters;
                 }
             }
             ++local.raw;local.snapshot=m.parallel->snapshot.get();active=true;
         }
-        ~RawPermit(){if(active && !--memory.local_state().raw)memory.release_exclusive();}
+        ~RawPermit(){if(active && !--memory.local_state().raw){memory.release_exclusive();
+            if(held_from){const auto ns=anyps3_ft::now()-held_from;if(ns>=200000)anyps3_ft::put(held_from,anyps3_ft::Mark,0x564b0102,ns,holder,0);}}}
         RawPermit(const RawPermit&)=delete;
     };
     struct RawYield {
@@ -352,12 +357,20 @@ TYPES = RESERVATION_WAIT_TYPES + r'''
             page_broker.prepare(r.bytes->data(),r.bytes->size());
             auto& weak=parallel->backings[r.bytes.get()];auto state=weak.lock();
             if(!state){state=std::make_shared<ParallelMemory::BackingState>(r.bytes);weak=state;}
-            next->maps.push_back({r,std::move(state)});
+            next->maps.push_back({r,std::move(state)});next->spans.push_back({r.base,r.base+r.bytes->size()});
         }
         inline_publish(next->maps);
         // A watch may predate mapping a retained backing. Rebuild its live
         // summary after prepare, including host radix leaves created now.
-        host_access_observer.refresh_summary();cpu_dirty_filter.refresh_summary();
+        // Unchanged maps keep their summaries: page_summary maintains them with every watch.
+        std::vector<std::pair<std::uintptr_t,std::uintptr_t>> fresh;   // host page ranges [first,last]
+        for(const auto& map:next->maps){const auto& r=map.region;
+            if(r.bytes->size() && (!parallel->snapshot || std::none_of(parallel->snapshot->maps.begin(),parallel->snapshot->maps.end(),[&](const auto& old){
+                    const auto& o=old.region;return o.base==r.base && o.flags==r.flags && o.identity==r.identity && o.bytes==r.bytes;}))){
+                const auto at=reinterpret_cast<std::uintptr_t>(r.bytes->data());fresh.push_back({at>>12,(at+r.bytes->size()-1)>>12});}}
+        // A map that got its place in the view only now (an earlier mremap failed) is not new here, but its entries are.
+        fresh.insert(fresh.end(),inline_flat.rewritten.begin(),inline_flat.rewritten.end());
+        host_access_observer.refresh_summary(fresh);cpu_dirty_filter.refresh_summary(fresh);
         parallel->snapshot=std::move(next);
         if(concurrent())local_state().snapshot=parallel->snapshot.get();
     }
@@ -472,9 +485,14 @@ TYPES = RESERVATION_WAIT_TYPES + r'''
     // path, which raises the original error. Two guest pages 256 KiB apart share an entry (64 entries by page number).
     [[gnu::noinline]] const ScalarCache* refill_parallel_map(LocalAccess& local,std::uint64_t address,unsigned size,bool write){
         if(address>UINT32_MAX || !size || size>UINT64_C(0x100000000)-address)return nullptr;
-        for(const auto& map:local.snapshot->maps){const auto& r=map.region;
-            if(address>=r.base && address-r.base<r.bytes->size() && size<=r.bytes->size()-(address-r.base)){
-                cache_scalar_mapping(local,map,address);return cached_parallel_map(local,address,size,write);}}
+        auto holds=[&](const ParallelMemory::Mapping& map){const auto& r=map.region;
+            return address>=r.base && address-r.base<r.bytes->size() && size<=r.bytes->size()-(address-r.base);};
+        const auto& maps=local.snapshot->maps;const auto& spans=local.snapshot->spans;
+        // The published spans select the mapping; its live backing confirms it. No confirmed candidate: the original scan decides.
+        for(std::size_t i=0;i<spans.size();++i)if(address>=spans[i].first && address<spans[i].second && size<=spans[i].second-address){
+            if(!holds(maps[i]))break;
+            cache_scalar_mapping(local,maps[i],address);return cached_parallel_map(local,address,size,write);}
+        for(const auto& map:maps)if(holds(map)){cache_scalar_mapping(local,map,address);return cached_parallel_map(local,address,size,write);}
         return nullptr;
     }
     [[gnu::always_inline]] const ScalarCache* admitted_parallel_map(LocalAccess& local,std::uint64_t address,unsigned size,bool write){
@@ -1144,7 +1162,7 @@ TYPES = RESERVATION_WAIT_TYPES + r'''
         static_assert(sizeof(Table)==1 && alignof(Table)==1,"one blocker byte per guest page");
         struct Map {std::uint64_t guest,size,bytes;unsigned flags;std::uintptr_t host;std::uint64_t identity;std::shared_ptr<GuestBacking> pin;};
         std::uint8_t* base=nullptr;Table* table=nullptr;std::vector<Map> maps;std::mutex mutex;
-        std::uint64_t remaps=0,publications=0;
+        std::uint64_t remaps=0,publications=0;std::vector<std::pair<std::uintptr_t,std::uintptr_t>> rewritten;   // host page ranges whose entries the last publication rebuilt
         InlineFlat()=default;
         // Address-space copies start without a view; the source keeps its own.
         InlineFlat(const InlineFlat&){}
@@ -1233,7 +1251,9 @@ TYPES = RESERVATION_WAIT_TYPES + r'''
         if constexpr(N==1)return (address>>32)==0;
         else return (address&UINT64_C(0xffffffff00000fff))<=4096-N;
     }
-    // Rebuild under map publication (RawPermit: no section is active).
+    // Update under map publication (RawPermit: no section is active). Only the pages of added, removed or re-flagged maps are
+    // written. The entries of an unchanged map stay as they are: observers, dirty watches, claims and reservations maintain
+    // them through inline_mark_host. (Rebuilding all 2^20 entries plus 32 reservation lines per mapped page cost ~8 ms.)
     void inline_publish(const std::vector<ParallelMemory::Mapping>& next){
 #if defined(__linux__) && defined(__x86_64__)
         auto& f=inline_flat;std::lock_guard<std::mutex> lock(f.mutex);
@@ -1253,20 +1273,25 @@ TYPES = RESERVATION_WAIT_TYPES + r'''
         auto unmap=[&](std::uint64_t guest,std::uint64_t size){
             if(mmap(f.base+guest,size,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED,-1,0)==MAP_FAILED)
                 throw std::runtime_error("guest flat view unmap failed");};
-        for(const auto& old:f.maps)if(std::none_of(want.begin(),want.end(),[&](const auto& w){return same(old,w);}))unmap(old.guest,old.size);
-        std::vector<InlineFlat::Map> mapped;
+        auto block=[&](std::uint64_t guest,std::uint64_t size){
+            for(std::uint64_t i=guest>>12;i<(guest+size)>>12;++i)f.table[i].store(InlineFlat::no_load|InlineFlat::no_store,std::memory_order_relaxed);};
+        if(f.maps.empty())block(0,InlineFlat::pages<<12);
+        for(const auto& old:f.maps)if(std::none_of(want.begin(),want.end(),[&](const auto& w){return same(old,w);})){unmap(old.guest,old.size);block(old.guest,old.size);}
+        std::vector<InlineFlat::Map> mapped;std::vector<std::size_t> changed;
         for(auto& w:want){
-            if(std::none_of(f.maps.begin(),f.maps.end(),[&](const auto& old){return same(old,w);})){
+            const auto known=std::find_if(f.maps.begin(),f.maps.end(),[&](const auto& old){return same(old,w);});
+            if(known==f.maps.end() || known->flags!=w.flags)changed.push_back(mapped.size());
+            if(known==f.maps.end()){
                 void* target=f.base+w.guest;
                 void* p=mremap(w.pin->coherent_data(),0,w.size,MREMAP_MAYMOVE|MREMAP_FIXED,target);
-                if(p!=target){if(p!=MAP_FAILED)munmap(p,w.size);unmap(w.guest,w.size);continue;}
+                if(p!=target){if(p!=MAP_FAILED)munmap(p,w.size);unmap(w.guest,w.size);changed.pop_back();continue;}
                 ++f.remaps;
             }
             mapped.push_back(std::move(w));
         }
-        f.maps=std::move(mapped);
-        for(std::uint64_t i=0;i<InlineFlat::pages;++i)f.table[i].store(InlineFlat::no_load|InlineFlat::no_store,std::memory_order_relaxed);
-        for(const auto& map:f.maps){
+        f.maps=std::move(mapped);f.rewritten.clear();
+        for(const auto index:changed){const auto& map=f.maps[index];f.rewritten.push_back({map.host>>12,(map.host+map.bytes-1)>>12});}
+        for(const auto index:changed){const auto& map=f.maps[index];
             const auto full=map.bytes>>12;
             const std::uint8_t bits=((map.flags&4)?0:InlineFlat::no_load)|(((map.flags&2) && !(map.flags&1))?0:InlineFlat::no_store);
             const ParallelMemory::BackingState* state=nullptr;

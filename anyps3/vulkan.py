@@ -9,6 +9,7 @@ from .rsx_vk_compute import HEADERS as COMPUTE_HEADERS, MEMBERS as COMPUTE_MEMBE
 from .rsx_vk_graphics import MEMBERS as GRAPHICS_MEMBERS
 from .rsx_vk_present import MEMBERS as PRESENT_MEMBERS
 from .rsx_vk_conditional import MEMBERS as CONDITIONAL_MEMBERS
+from .rsx_vk_warm import MEMBERS as WARM_MEMBERS
 from .rsx_vblank import VBLANK_CPP
 
 CPP = r'''
@@ -90,6 +91,9 @@ struct VulkanHostService {
     }
 };
 
+// Lifted PPU/SPU units never use the renderer: they only see its name, so that a renderer change does not recompile them.
+class NativeVulkan;
+#ifndef ANYPS3_LIFTED_UNIT
 class NativeVulkan {
     std::shared_ptr<VulkanHostService> graphics_host;
     VkInstance instance=VK_NULL_HANDLE;
@@ -131,7 +135,7 @@ class NativeVulkan {
     }
     void destroy()noexcept{
 #ifdef ANYPS3_RSX_VK
-        completion_stop();recorder_stop();
+        gpu_warm_stop();completion_stop();recorder_stop();
         graphics_wsi.reset();
 #endif
         if(device){
@@ -190,8 +194,11 @@ class NativeVulkan {
             if(staging)vkFreeMemory(device,staging,nullptr);
         }
     };
-''' + COMPUTE_MEMBERS + GRAPHICS_MEMBERS + PRESENT_MEMBERS + CONDITIONAL_MEMBERS + r'''
+''' + COMPUTE_MEMBERS + GRAPHICS_MEMBERS + PRESENT_MEMBERS + CONDITIONAL_MEMBERS + WARM_MEMBERS + r'''
 public:
+    std::uint64_t device_local_bytes()const{   // the largest device-local heap
+        std::uint64_t bytes=0;for(unsigned i=0;i<memory.memoryHeapCount;++i)if(memory.memoryHeaps[i].flags&VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)bytes=std::max<std::uint64_t>(bytes,memory.memoryHeaps[i].size);
+        return bytes;}
     std::string device_name;
     std::uint32_t device_type=0;
     std::uint64_t clears=0,readbacks=0;
@@ -254,7 +261,7 @@ public:
 #endif
             VkDeviceCreateInfo di{};di.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;di.queueCreateInfoCount=1;di.pQueueCreateInfos=&q;
             #ifdef ANYPS3_RSX_VK
-            VkDeviceQueueCreateInfo queue_infos[2]{q,q};
+            VkDeviceQueueCreateInfo queue_infos[3]{q,q,q};
             {const char* v=std::getenv("ANYPS3_RSX_ASYNC_UPLOAD");if(v && std::strcmp(v,"0") && std::strcmp(v,"1"))throw std::runtime_error("invalid ANYPS3_RSX_ASYNC_UPLOAD");
                 if(!v || !std::strcmp(v,"1")){
                     std::uint32_t n=0;vkGetPhysicalDeviceQueueFamilyProperties(physical,&n,nullptr);std::vector<VkQueueFamilyProperties> families(n);vkGetPhysicalDeviceQueueFamilyProperties(physical,&n,families.data());
@@ -267,6 +274,8 @@ public:
                     if(same && std::strcmp(same,"0") && std::strcmp(same,"1"))throw std::runtime_error("invalid ANYPS3_RSX_TEST_ASYNC_SAME_QUEUE");
                     if(transfer_family==UINT32_MAX && same && !std::strcmp(same,"1") && families[family].timestampValidBits){transfer_family=family;transfer_timestamp_bits=families[family].timestampValidBits;}}}
             if(transfer_family!=UINT32_MAX && transfer_family!=family){queue_infos[1].queueFamilyIndex=transfer_family;di.queueCreateInfoCount=2;di.pQueueCreateInfos=queue_infos;}
+            const float warm_priority=0;
+            if(gpu_warm_enabled(device_type) && (warm_family=gpu_warm_family())!=UINT32_MAX){auto& w=queue_infos[di.queueCreateInfoCount++];w.queueFamilyIndex=warm_family;w.pQueuePriorities=&warm_priority;di.pQueueCreateInfos=queue_infos;}
             #endif
             #ifdef ANYPS3_RSX_VK
             VkPhysicalDeviceTimelineSemaphoreFeatures timeline{};timeline.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
@@ -330,7 +339,7 @@ public:
             pi.queueFamilyIndex=family;pi.flags=VK_COMMAND_POOL_CREATE_TRANSIENT_BIT|VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
             check(vkCreateCommandPool(device,&pi,nullptr,&pool),"vkCreateCommandPool");
 #ifdef ANYPS3_RSX_VK
-            recorder_start();completion_start();
+            recorder_start();completion_start();gpu_warm_start();
 #endif
             std::fprintf(stderr,"native Vulkan device=%s type=%u\n",device_name.c_str(),device_type);
         }catch(...){destroy();throw;}
@@ -444,5 +453,6 @@ public:
         clear(rgba,width,height,0,0,0,0,0,true);
     }
 };
+#endif
 #endif
 '''

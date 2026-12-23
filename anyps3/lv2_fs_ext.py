@@ -91,7 +91,7 @@ CPP = r'''
     if(number==821 || number==832){
         const auto it=s.fs.files.find(std::uint32_t(r[3]));if(it==s.fs.files.end())return 0x8001002a;
         const auto& file=*it->second;
-        if(number==832){
+        if(number==832){native_fs_order(s,std::uint32_t(r[3]));
             if(!(file.flags&3))return 0x8001002a;
             if(file.path.readonly)return 0x80010026;
             if(r[4]>INT64_MAX)return 0x80010002;

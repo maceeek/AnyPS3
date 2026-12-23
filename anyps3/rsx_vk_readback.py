@@ -15,7 +15,7 @@ MEMBERS = r'''
             case VK_FORMAT_R16G16B16A16_SFLOAT:image_bpp=8;break;case VK_FORMAT_R32G32B32A32_SFLOAT:image_bpp=16;break;default:break;}
         const auto input_bytes=std::uint64_t(image->width)*image->height*image->layers*image_bpp;
         const bool stencil=depth && format==2;
-        graphics_begin(b);
+        graphics_ms_planes(b,image.get());graphics_begin(b);
         const auto input=graphics_space(b,input_bytes),stencil_at=stencil?graphics_space(b,input_bytes/4):0;
         const auto table=graphics_space(b,words.size()*4),output=graphics_space(b,words.size()*4);
         if(!word_buffer)word_buffer=graphics_buffer(b,words.data(),words.size()*4);

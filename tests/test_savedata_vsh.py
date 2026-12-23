@@ -91,6 +91,7 @@ HARNESS = r'''
    assert(service_sysutil_connect(s,cond));
  };
  auto take=[&]{
+   while(d.committing){(void)service_sysutil_connect(s,cond);std::this_thread::yield();}   // a commit replies when the disk has it
    B b;for(;;){assert(word(base+24)==2 && word(base+16)>0);const auto n=word(base+16),at=word(base+12),end=word(base+20);
      for(unsigned i=0;i<n;++i)b.push_back(raw[base+1024+(at+i)%cap]);
      put(base+12,(at+n)%cap);put(base+16,0);
@@ -269,6 +270,35 @@ class SaveDataVshTests(unittest.TestCase):
         self.assertEqual(sfo['PARENTAL_LEVEL'], 7)
         self.assertEqual(sfo['SAVEDATA_DIRECTORY'], 'BCES00511_SLOT1')
         self.assertEqual(sfo['SAVEDATA_LIST_PARAM'], 'SLOT1')
+
+    def test_commit_parks_its_reader_and_reports_disk_errors_after_the_fact(self):
+        param = bytes(1552)
+        begin = ('send(' + vector(owner(mode=2)) + ');take();send(' + vector(load(mode=2)) + ');take();'
+                 'send(' + vector(stat_request(mode=2, maximum=0)) + ');take();next();'
+                 'send(' + vector(open_request(mode=2, param=param)) + ');check(take(),"resOpenSaveData",0);'
+                 'send(' + vector(file_request('writeData', 1, offset=0, size=2)) + ');take();')
+        close = 'send(' + vector(abort()) + ');'
+        self.run_native(r'''const auto parent=std::filesystem::path(hdd)/"home/00000001/savedata",dir=parent/"BCES00511_SLOT1";
+ auto disk=[&]{std::ifstream f(dir/"DATA.BIN",std::ios::binary);return B(std::istreambuf_iterator<char>(f),{});};
+ auto count=[&]{unsigned n=0;for(const auto& e:std::filesystem::directory_iterator(parent)){(void)e;++n;}return n;};
+''' + begin + 'send(B{65,66});take();assert(!std::filesystem::exists(dir));' + close + r'''
+ // The request is consumed, nothing is replied and the transaction is still owned until the disk has the data.
+ assert(word(base+16)==0 && word(base+24)==0 && d.committing && d.owner && d.replies.empty());
+ fault([&]{savedata_vsh::request_impl(s,''' + vector(owner(mode=3)) + r''');});
+ while(!d.committing->done)std::this_thread::yield();
+ assert(d.owner && d.replies.empty());   // the host thread itself changes no guest-visible state
+ s.settings.vsh_ui.park_pending=false;assert(service_sysutil_connect(s,cond));assert(!s.settings.vsh_ui.park_pending && !d.owner && !d.committing);
+ check(take(),"resAbort",0);assert(disk()==B({65,66}) && count()==1);
+''' + begin + r'''send(B{67,68});take();
+ // An unfinished commit parks the reader without a reply (a job that never completes by itself stands in for a slow disk).
+ d.committing=std::make_shared<NativeSavedata::Commit>();s.settings.vsh_ui.park_pending=false;
+ assert(!service_sysutil_connect(s,cond) && s.settings.vsh_ui.park_pending && word(base+16)==0);assert(sysutil_save_ui_waiting(s));d.committing.reset();
+ // A staging directory that vanished is a real I/O error: reported in the reply, old data kept, the transaction stays with its owner.
+ std::filesystem::rename(d.staging,parent/"elsewhere");
+''' + close + r'''check(take(),"resAbort",0x80029201);assert(d.failed && d.owner && !d.committing && disk()==B({65,66}));
+''' + close + r'''check(take(),"resAbort",0);assert(!d.owner && disk()==B({65,66}));
+ // Dropping the service with a commit in flight finishes it instead of leaving half a save.
+''' + begin + 'send(B{69,70});take();' + close + 's.settings.savedata=NativeSavedata{};assert(disk()==B({69,70}));')
 
     def test_two_real_directories_are_sorted_before_limiting(self):
         self.run_native(r'''

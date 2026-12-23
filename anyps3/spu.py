@@ -247,12 +247,12 @@ def lift_parts(pc, word, *, runtime=False):
     return body,nxt
 
 
-def generate(images: tuple[ElfImage,...], overlays: tuple[tuple[tuple[int,bytes],...],...] = ()) -> str:
-    core,functions,dispatch=generate_parts(images,overlays)
+def generate(images: tuple[ElfImage,...], overlays: tuple[tuple[tuple[int,bytes],...],...] = (), entry_digests=frozenset()) -> str:
+    core,functions,dispatch=generate_parts(images,overlays,entry_digests)
     return '\n'.join([core,*(text for _,text in functions),dispatch])
 
 
-def generate_parts(images: tuple[ElfImage,...], overlays: tuple[tuple[tuple[int,bytes],...],...] = ()):
+def generate_parts(images: tuple[ElfImage,...], overlays: tuple[tuple[tuple[int,bytes],...],...] = (), entry_digests=frozenset()):
     """Return (helpers, [(name, native function)], dispatchers) for split compilation."""
     lines=[]
     fingerprints=[];reloc_sources=[]
@@ -273,7 +273,7 @@ def generate_parts(images: tuple[ElfImage,...], overlays: tuple[tuple[tuple[int,
         reloc_sources.append(sources)
     # Content-validated superblocks of every source (spu_block.py). Dispatch is
     # by content, so any image's translation serves any thread with equal bytes.
-    functions,native_dispatch=generate_blocks(images,overlays,lift_parts)
+    functions,native_dispatch=generate_blocks(images,overlays,lift_parts,entry_digests)
     lines.append('static void spu_prepare(PpuState& s,NativeSpu::Thread& t,std::uint8_t* ls){(void)s;(void)t;(void)ls;')
     if any(identity is not None for identity in fingerprints):
         lines.append('const auto hash=crc32(std::vector<std::uint8_t>(ls,ls+0x40000));')
@@ -284,7 +284,20 @@ def generate_parts(images: tuple[ElfImage,...], overlays: tuple[tuple[tuple[int,
     lines.append('throw std::runtime_error("SPU image has no matching native AOT translation");}')
     lines.append(generate_index(reloc_sources))
     lines.append(native_dispatch)
-    lines.append(r"""static void spu_step(PpuState& s,NativeSpu::Thread& t,std::uint8_t* ls,unsigned budget=1,std::uint64_t limit=UINT64_MAX,bool trace=false){
+    lines.append(r"""// ANYPS3_SPU_ENTRY_LOG=FILE (diagnostic, input of spu_entries.py): interpreter entries by the 32 bytes that follow.
+static const bool spu_entry_log_on=[]{const char* v=std::getenv("ANYPS3_SPU_ENTRY_LOG");return v && *v;}();
+[[gnu::noinline]] static void spu_entry_note(std::uint32_t pc,const std::uint8_t* ls){
+    if(pc%4 || pc>0x40000-32)return;
+    static std::mutex mutex;static std::map<std::array<std::uint8_t,32>,std::uint64_t> counts;
+    std::array<std::uint8_t,32> code;std::memcpy(code.data(),ls+pc,32);
+    std::lock_guard<std::mutex> lock(mutex);const auto n=++counts[code];
+    if(n&(n-1))return;
+    static FILE* const file=std::fopen(std::getenv("ANYPS3_SPU_ENTRY_LOG"),"wx");
+    if(!file)throw std::runtime_error("ANYPS3_SPU_ENTRY_LOG: cannot create a new file");
+    char text[65];for(unsigned i=0;i<32;++i)std::snprintf(text+2*i,3,"%02x",code[i]);
+    if(std::fprintf(file,"spu-entry-1 %s %" PRIu64 " %x\n",text,n,pc)<0 || std::fflush(file))throw std::runtime_error("ANYPS3_SPU_ENTRY_LOG: write failed");
+}
+static void spu_step(PpuState& s,NativeSpu::Thread& t,std::uint8_t* ls,unsigned budget=1,std::uint64_t limit=UINT64_MAX,bool trace=false){
     HostAccessContext origin(HostAccessOrigin::Engine::Spu,t.id,t.pc,&t.steps);
     if(!budget)return;
     // Only spu_prepare binds a thread to a translated image; never run unbound LS.
@@ -304,6 +317,7 @@ def generate_parts(images: tuple[ElfImage,...], overlays: tuple[tuple[tuple[int,
                 if(!t.block_budget || t.steps>=limit || t.block_control_exit)return;
         }
         spu_stat(t,10);
+        if(__builtin_expect(spu_entry_log_on,0) && !t.block_trace)spu_entry_note(t.pc,ls);
         if(t.block_trace){t.reloc_delta=0;spu_interpret_block(s,t,ls);}
         else{
             // Exact interpreter until the next superblock leader. Interrupts are sampled

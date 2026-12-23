@@ -101,7 +101,8 @@ struct RsxOwnerQueue {
     }
     void launch(){
         if(thread.joinable())throw std::runtime_error("RSX owner already launched");
-        thread=std::thread([this]{current=this;owner=std::this_thread::get_id();
+        anyps3_slice::latency_thread(); // the coordinator starts the worker
+        thread=std::thread([this]{anyps3_slice::latency_thread();current=this;owner=std::this_thread::get_id();
             std::shared_ptr<Request> request;
             try{const auto scope=thread_scope?thread_scope():nullptr;for(;;){
                 {std::unique_lock<std::mutex> lock(mutex);const auto seen=generation;

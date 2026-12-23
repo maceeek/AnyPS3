@@ -5,10 +5,17 @@ The codec is shared with RTT reinterpretation; filtering/remap remain separate.
 from .rsx_graphics_raw_texture import GLSL as RAW_GLSL
 MEMBERS = r'''
     std::uint64_t graphics_texture_decodes=0,graphics_texture_decode_bytes=0;
-    std::uint64_t graphics_decode_texture(GraphicsBatch& b,const std::vector<unsigned>& data,std::uint64_t output_bytes){b.sync();
+    // Input block: the words of data (header, unit table, level table; data[2] = its own size, the word index of the texels), then the
+    // raw guest bytes, zero-filled to a whole word. The texels go straight from their snapshot into the arena.
+    std::uint64_t graphics_decode_texture(GraphicsBatch& b,const std::vector<unsigned>& data,const std::uint8_t* raw,std::uint64_t raw_bytes,std::uint64_t output_bytes){b.sync();
         GraphicsSite site(SiteDecode);
-        const auto input_bytes=data.size()*4;
-        const auto at=graphics_upload(b,data.data(),input_bytes),output=graphics_space(b,output_bytes);
+        const auto header_bytes=data.size()*4,input_bytes=header_bytes+((raw_bytes+3)&~UINT64_C(3));
+        if(data.size()<8 || data[2]!=data.size())throw std::runtime_error("RSX texture decode header");
+        graphics_begin(b,false);const auto at=graphics_space(b,input_bytes);
+        {auto* to=static_cast<char*>(b.map)+at;std::memcpy(to,data.data(),header_bytes);std::memcpy(to+header_bytes,raw,raw_bytes);
+            std::memset(to+header_bytes+raw_bytes,0,input_bytes-header_bytes-raw_bytes);}
+        b.upload_bytes+=input_bytes;::RsxPerfCounters::add(::RsxPerfCounters::upload_bytes,input_bytes);
+        const auto output=graphics_space(b,output_bytes);
         // Descriptor offsets are relative to at; outputs follow the input in
         // the same device arena. Source and destination cannot overlap.
         auto* header=static_cast<unsigned*>(b.map)+at/4;header[7]=unsigned((output-at)/4);

@@ -18,6 +18,10 @@ def field(default, description, group, *, scope="launch", env=None, advanced=Fal
 # turning them off only made games unplayable (serial SPU) or measurably slower
 # (RSX on the PPU coordinator), so launches always enable them.
 ALWAYS_ON_ENV = ("ANYPS3_RSX_WORKER", "ANYPS3_SPU_THREADS")
+# What a render scale above 1 needs to hold the frame rate (HIRES10: 1440p walks were only measured with all of them): each draw
+# only at the high resolution, two samples per pixel instead of separate planes, and a deeper queue of submitted frames.
+FAST_SCALE_ENV = {"ANYPS3_RENDER_SCALE_LAZY_NATIVE": "1", "ANYPS3_RENDER_SCALE_MSAA": "1", "ANYPS3_RENDER_SCALE_MSAA_LOAD": "1",
+                  "ANYPS3_RSX_FLIGHTS": "8"}
 # Former setting keys ignored when read from older settings files: the two
 # features above, and A/B switches whose runtime default is on (an unchecked box
 # exported =0 and silently disabled them).
@@ -36,7 +40,7 @@ FIELDS = {
     "build.keep_intermediates": field(False, "Keep generated C++ and object files.", "Build", scope="build"),
     "build.object_cache_gib": field(40, "Maximum shared object-cache size in GiB.", "Build", scope="build", minimum=0, maximum=4096),
     "run.memory_max": field("24G", "Game memory limit.", "Performance", format="memory", concurrent_memory=True),
-    "run.cpus": field("0-5,12-17" if (os.cpu_count() or 1) >= 24 else "", "Game CPU set; empty allows all CPUs.", "Performance", format="cpus"),
+    "run.cpus": field("", "Game CPU set; empty allows all CPUs (the runtime places its threads by cache itself).", "Performance", format="cpus"),
     "run.stop_timeout": field(5, "Seconds between SIGTERM and SIGKILL.", "General", minimum=1, maximum=60),
     "run.keep": field(20, "Number of completed run records to retain.", "General", minimum=1, maximum=10000),
     "performance.rsx_threads": field(0, "RSX CPU threads (0 uses runtime default).", "Performance", env="ANYPS3_RSX_THREADS", minimum=0, maximum=128, advanced=True),
@@ -49,6 +53,8 @@ FIELDS = {
     "video.render_scale": field(1, "Multiplies internal width and height. Higher values improve detail and increase GPU work. Takes effect on the next launch.",
                                 "Video", env="ANYPS3_RENDER_SCALE", minimum=1, maximum=4, choices=[1, 2, 3, 4],
                                 label="Internal rendering resolution", choice_labels={"1": "Native (1×)", "2": "2×", "3": "3×", "4": "4×"}),
+    "video.fast_render_scale": field(True, "Renders only the higher resolution instead of both it and the native one. Turn off if a scaled game shows wrong images. "
+                                     "No effect at the native resolution.", "Video", label="Fast rendering above native resolution", advanced=True),
     "audio.enabled": field(True, "Play game audio through SDL. Turn off for silent playback.", "Audio", label="Enable game audio"),
     "input.rumble": field(True, "Allow game controller vibration.", "Input", env="ANYPS3_PAD_RUMBLE"),
     "input.sdl_mappings": field("", "SDL GameController mapping database entries.", "Input", env="SDL_GAMECONTROLLERCONFIG"),
@@ -230,6 +236,8 @@ def run_environment(lib, title, settings, available, run_dir):
         if key == "performance.rsx_threads" and value == 0:
             continue
         env[variable] = str(int(value)) if type(value) is bool else str(value)
+    if settings["video.fast_render_scale"] and "ANYPS3_RENDER_SCALE" in available and settings["video.render_scale"] > 1:
+        env.update({variable: value for variable, value in FAST_SCALE_ENV.items() if variable in available})
     if "ANYPS3_PAD_CONFIG" in available:
         atomic_json(run_dir/"pads.json", json.loads(settings["input.pad_config"]))
         env["ANYPS3_PAD_CONFIG"] = str(run_dir/"pads.json")

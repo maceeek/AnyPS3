@@ -16,7 +16,7 @@ import time
 
 from .errors import AnyPS3Error
 
-FLAGS = ('-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-pthread')
+FLAGS = ('-std=c++17', '-O2', '-ffunction-sections', '-Wall', '-Wextra', '-Werror', '-pthread')
 
 
 def write_units(directory: Path, units: dict[str, str]) -> dict:
@@ -61,6 +61,19 @@ def object_key(source: Path, compile_flags: list[str], compiler: bytes) -> str:
     if process.returncode:
         raise AnyPS3Error(f'Preprocessing {source} for the object cache failed.')
     return digest.hexdigest()
+
+
+def icf_flags() -> list[str]:
+    """Identical code folding at link time, where lld is installed (ANYPS3_LINK_ICF=0 keeps the default linker).
+
+    Every translated unit carries its own copy of the static PPU/SPU helpers it uses (~140 copies each); the copies evict each
+    other from the instruction caches. Folding needs one section per function (-ffunction-sections in FLAGS). No code of the
+    runtime compares function addresses.
+    """
+    value = os.environ.get('ANYPS3_LINK_ICF', '1')
+    if value not in ('0', '1'):
+        raise AnyPS3Error('ANYPS3_LINK_ICF must be 0 or 1.')
+    return ['-fuse-ld=lld', '-Wl,--icf=all'] if value == '1' and os.name == 'posix' and shutil.which('ld.lld') else []
 
 
 def compile_units(sources: list[Path], output: Path, *, flags=FLAGS, defines=(), libraries=(),
@@ -116,15 +129,20 @@ def compile_units(sources: list[Path], output: Path, *, flags=FLAGS, defines=(),
     if failed:
         raise AnyPS3Error('Native unit compilation failed: '+', '.join(failed)+f' (logs in {objects})')
     link_start = time.monotonic()
-    result = subprocess.run(['c++', *compile_flags, *(str(t) for *_, t in results), *libraries, '-o', str(output)],
-                            capture_output=True)
+    folding = icf_flags()
+    def link(extra):
+        return subprocess.run(['c++', *compile_flags, *extra, *(str(t) for *_, t in results), *libraries, '-o', str(output)],
+                              capture_output=True)
+    result = link(folding)
+    if result.returncode and folding:
+        folding, result = [], link([])
     (objects/'link.log').write_bytes(result.stdout+result.stderr)
     if result.returncode:
         raise AnyPS3Error(f'Native link failed (log {objects/"link.log"})')
     return dict(compiler_flags=compile_flags, spu_compiler_flags=[*compile_flags, *spu_extra_flags], libraries=list(libraries),
                 object_cache=str(cache) if cache else None, object_cache_hits=sorted(hits),
                 units={name: round(seconds, 1) for name, _, seconds, _ in results},
-                link_seconds=round(time.monotonic()-link_start, 1),
+                link_flags=folding, link_seconds=round(time.monotonic()-link_start, 1),
                 total_seconds=round(time.monotonic()-started, 1))
 
 

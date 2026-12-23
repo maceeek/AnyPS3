@@ -76,6 +76,10 @@ CPP = r'''
     // A real process-wide exit must never return to the generated import stub.
     if(s.atexit_callback || s.at_exit_callback)
         throw std::runtime_error("sys_process_exit requires registered process atexit callbacks");
+    // VSH is a process of its own: a save it is still writing survives the exit of the game. A failed one has no reader left for its
+    // reply, so it stops here instead of being lost silently.
+    if(const auto save=std::move(s.settings.savedata.committing)){
+        s.settings.savedata.committing.reset();save->thread.join();if(save->error)std::rethrow_exception(save->error);}
     const auto status=static_cast<std::int32_t>(s.r[3]);
     std::fprintf(stderr,"native process exit status=%" PRId32 "\n",status);
     if(std::fflush(nullptr)!=0)throw std::runtime_error("sys_process_exit host stream flush failed");

@@ -11,7 +11,7 @@ from tests.test_rsx_vk import LIBRARIES
 
 MAIN = r'''
 static void alias_tests(){
- std::unique_ptr<NativeVulkan> renderer;
+ std::unique_ptr<NativeVulkan,NativeVulkanDelete> renderer;
  for(unsigned mode=0;mode<37;++mode){PpuState cpu,gpu;gpu.rsx.renderer=std::move(renderer);const auto before=gpu.rsx.renderer?gpu.rsx.renderer->compute_dispatches:0;
   for(auto* s:{&cpu,&gpu}){setup_draw(*s,8,8,mode==16?512:128,mode==16);auto& r=s->rsx.registers;
    r[0x214]=r[0x210];r[0x22c]=r[0x20c];r[0xa74]=1;r[0xa6c]=0x207;r[0xa70]=mode!=0;
@@ -88,7 +88,7 @@ static void flow_program(PpuState& s,unsigned mode){
  unsigned word=0;for(const auto& i:fp){fpword(s,word++,i.d);fpword(s,word++,i.s0);fpword(s,word++,i.s1);fpword(s,word++,i.s2);if(i.has_constant)for(float v:i.constant)fpword(s,word++,float_bits(v));}
 }
 static void flow_tests(){
- std::unique_ptr<NativeVulkan> renderer;
+ std::unique_ptr<NativeVulkan,NativeVulkanDelete> renderer;
  for(unsigned mode=0;mode<7;++mode){PpuState cpu,gpu;gpu.rsx.renderer=std::move(renderer);const auto before=gpu.rsx.renderer?gpu.rsx.renderer->graphics_draws:0;for(auto* s:{&cpu,&gpu}){setup_draw(*s,8,8,128,false);
    if(mode==3 || mode==4)texture_fp(*s);
    flow_program(*s,mode==3?1u:mode==4?0u:mode);

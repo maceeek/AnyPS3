@@ -818,10 +818,10 @@ static bool scaled_batch(PpuState& s,const Image& src,const Image& dst,unsigned 
     return true;
 }
 #ifdef ANYPS3_RSX_VK
-// Complete nearest copies whose source bytes already live in a D24S8 image.
+// Complete nearest copies whose source bytes already live in a D24S8 image, or in a 32-bit colour image (also a rectangle of it).
 // No bind_target here: a source read must not request write permission or mark
 // reservations. Pure fresh mappings and the current tile are checked each time.
-static bool scaled_depth_gpu(PpuState& s,const Image& src,const Image& dst,unsigned dx,unsigned dy){
+static bool scaled_depth_gpu(PpuState& s,const Image& src,const Image& dst,unsigned dx,unsigned dy,bool filter){
     const char* setting=std::getenv("ANYPS3_RSX_GPU_SCALED_DEPTH");
     if(setting && std::strcmp(setting,"0") && std::strcmp(setting,"1"))throw std::runtime_error("invalid ANYPS3_RSX_GPU_SCALED_DEPTH");
     if(setting && !std::strcmp(setting,"0"))return false;
@@ -829,7 +829,8 @@ static bool scaled_depth_gpu(PpuState& s,const Image& src,const Image& dst,unsig
        src.bpp!=4 || dst.bpp!=4 || src.swizzled || dst.swizzled || dst.pitch!=dst.width*4)return false;
     auto& session=*static_cast<rsxgraphics::Session*>(s.rsx.graphics_session);auto& m=s.memory;
     auto decline=[](const char* why){if(rsxgraphics::fallback_stats().enabled)++rsxgraphics::fallback_stats().paths[std::string("scaled_depth_decline_")+why];return false;};
-    for(unsigned attempt=0;attempt<2;++attempt){
+    // Each retry follows one submission (capacity) or one release of older destination layouts.
+    for(bool recycled=false,released=false;;){
         StableScope stability;if(!stable_scope(m,stability))return false;
         if(!session.observer_installed || session.previous_observer ||
            m.host_access_observer.lifetime.load(std::memory_order_acquire)!=session.observer_lifetime)return decline("observer");
@@ -869,7 +870,24 @@ static bool scaled_depth_gpu(PpuState& s,const Image& src,const Image& dst,unsig
         rsxdraw::Target from,to;if(!target(src,false,from) || !target(dst,true,to))return decline("mapping_interest");
         const auto a=reinterpret_cast<std::uintptr_t>(from.base),c=reinterpret_cast<std::uintptr_t>(to.base);
         if(a<c+to.mapping->size && c<a+from.mapping->size)return decline("alias");
-        std::size_t source=SIZE_MAX,destination=SIZE_MAX;
+        std::size_t source=SIZE_MAX,destination=SIZE_MAX;NativeVulkan::GraphicsRegion region{0,0,src.width,src.height};
+        // The level copies its tiled 960x704 colour buffer in short effects; a readback for each one stalled this thread for 4-12 ms.
+        // Rows and columns of one tile/pitch are linear in the logical offset, so a rectangle keeps its position in the image.
+        auto colour=[&](const rsxgraphics::Surface& surface){const auto& t=surface.target;
+            if(surface.depth || surface.partial || surface.samples!=1 || surface.format!=8 || !surface.image || !NativeVulkan::graphics_rgba8(*surface.image) ||
+               !surface.protectable || !surface.exposed.empty() || t.swizzle_width || t.bpp!=4 || t.pitch!=from.pitch || (from.tile && t.base_offset!=from.base_offset) ||
+               bool(t.tile)!=bool(from.tile) || t.offset>from.offset)return false;
+            if(from.tile){const auto& old=*t.tile;const auto& tile=*from.tile;
+                if(old.offset!=tile.offset || old.pitch!=tile.pitch || old.size!=tile.size || old.bank!=tile.bank || old.bound!=tile.bound || old.location!=tile.location ||
+                   old.compression!=tile.compression || old.base!=tile.base || old.range_word!=tile.range_word || old.format_word!=tile.format_word)return false;}
+            if(!t.mapping || t.mapping->parts.size()!=1 || t.mapping->parts[0].data-t.base_offset!=from.mapping->parts[0].data-from.base_offset)return false;
+            const auto delta=from.offset-t.offset,y=delta/from.pitch,x=delta%from.pitch/4;
+            if(x+std::uint64_t(src.width)>surface.width || y+std::uint64_t(src.height)>surface.height)return false;
+            region.x=x;region.y=y;return true;};
+        bool colour_source=false;
+        for(std::size_t i=0;i<session.surfaces.size();++i)if(colour(session.surfaces[i])){if(source!=SIZE_MAX)return decline("source_layout");source=i;colour_source=true;}
+        const unsigned format=colour_source?8:2;
+        auto stored=[&](const rsxgraphics::Surface& surface){return colour_source?NativeVulkan::graphics_rgba8(*surface.image):surface.image->format==VK_FORMAT_D24_UNORM_S8_UINT;};
         for(std::size_t i=0;i<session.surfaces.size();++i){const auto& surface=session.surfaces[i];
             if(surface.same(from,src.width,src.height,1,2,true)){
                 if(source!=SIZE_MAX || surface.partial || !surface.protectable || !surface.exposed.empty() || !surface.image || surface.image->format!=VK_FORMAT_D24_UNORM_S8_UINT)return decline("source_layout");
@@ -878,20 +896,39 @@ static bool scaled_depth_gpu(PpuState& s,const Image& src,const Image& dst,unsig
                 source=i;
             }
             if(surface.overlaps(to.base,to.mapping->size)){
-                if(destination!=SIZE_MAX || !surface.same(to,dst.width,dst.height,1,2,true) || surface.partial ||
-                   !surface.protectable || !surface.exposed.empty() || !surface.image || surface.image->format!=VK_FORMAT_D24_UNORM_S8_UINT)return decline("destination_layout");
+                if(colour_source && !surface.same(to,dst.width,dst.height,1,format,false))continue;   // released below
+                if(destination!=SIZE_MAX || !surface.same(to,dst.width,dst.height,1,format,!colour_source) || surface.partial ||
+                   !surface.protectable || !surface.exposed.empty() || !surface.image || !stored(surface))return decline("destination_layout");
                 destination=i;
             }
         }
         if(source==SIZE_MAX)return decline("source_missing");
-        for(std::size_t i=0;i<session.surfaces.size();++i)if(i!=source && session.surfaces[i].overlaps(from.base,from.mapping->size))return decline("source_alias");
+        if(filter && !colour_source)return decline("filter");
+        // Another owner of source bytes. A colour source may leave remainders of older layouts elsewhere in its tile, so only the
+        // bytes the source itself holds are compared.
+        for(std::size_t i=0;i<session.surfaces.size();++i)if(i!=source){
+            if(!colour_source){if(session.surfaces[i].overlaps(from.base,from.mapping->size))return decline("source_alias");continue;}
+            for(const auto& span:session.surfaces[source].physical)if(session.surfaces[i].overlaps(reinterpret_cast<const void*>(span.begin),span.end-span.begin))return decline("source_alias");}
+        // The level reuses one buffer for sections of different widths. As in bind(), an older layout of these bytes is written
+        // back once and dropped; the CPU path would read the source back for this and every later copy instead.
+        if(colour_source){
+            auto stale=[&](const rsxgraphics::Surface& surface){return surface.overlaps(to.base,to.mapping->size) && !surface.same(to,dst.width,dst.height,1,format,false);};
+            std::vector<GuestMemory::HostGuard::Span> affected;bool any=false;
+            for(const auto& surface:session.surfaces)if(stale(surface)){any=true;if(!surface.physical.empty())affected.push_back(surface.physical.front());}
+            if(any){
+                if(released)return decline("destination_layout");
+                released=true;pause.reset();if(stability.owns_lock())stability.unlock();
+                for(const auto& span:affected)session.flush(true,reinterpret_cast<const void*>(span.begin),span.end-span.begin,"surface_alias");
+                session.surfaces.erase(std::remove_if(session.surfaces.begin(),session.surfaces.end(),stale),session.surfaces.end());session.refresh_surface_watches();continue;}
+        }
         auto& vk=session.vk;const auto scale=vk.graphics_render_scale;
         const auto factor=scale>1?1+scale*scale:1;
         const auto required=vk.graphics_scaled_depth_budget(src.width,src.height,dst.width,dst.height);
         if(required>session.batch->capacity || (std::uint64_t(dst.width)*scale-1)*dx>UINT32_MAX ||
            (std::uint64_t(dst.height)*scale-1)*dy>UINT32_MAX)return decline("size");
         if(session.batch->used+required>session.batch->capacity){
-            if(attempt)return decline("capacity");
+            if(recycled)return decline("capacity");
+            recycled=true;
             // Submission/recycling can wait. Drop metadata before it and redo
             // every admission/identity test afterwards; never reuse these pins.
             pause.reset();if(stability.owns_lock())stability.unlock();session.submit_async("scaled_depth_capacity");continue;
@@ -901,23 +938,22 @@ static bool scaled_depth_gpu(PpuState& s,const Image& src,const Image& dst,unsig
             if(session.surfaces.size()>=64)return decline("surface_budget");
             std::uint64_t resident=0;for(const auto& surface:session.surfaces)resident+=surface.image->memory_bytes;
             if(resident+std::uint64_t(dst.width)*dst.height*4*factor>256*1024*1024ull*factor)return decline("surface_budget");
-            created.emplace(rsxgraphics::Surface{to,dst.width,dst.height,1,2,true,false,{},{}});
+            created.emplace(rsxgraphics::Surface{to,dst.width,dst.height,1,format,!colour_source,false,{},{}});
             session.prepare_protection(*created);
             if(!created->protectable || !created->exposed.empty())return decline("destination_protection");
-            created->image=session.surface_image(VK_FORMAT_D24_UNORM_S8_UINT,dst.width,dst.height,1,true);
+            created->image=session.surface_image(colour_source?VK_FORMAT_R8G8B8A8_UNORM:VK_FORMAT_D24_UNORM_S8_UINT,dst.width,dst.height,1,!colour_source);
         }
         const auto input=session.surfaces[source].image;
         auto& output=created?*created:session.surfaces[destination];
-        if(!vk.graphics_scaled_depth_bytes(*session.batch,input,output.image,dx,dy))return decline("device_bounds");
+        if(!vk.graphics_scaled_bytes(*session.batch,input,output.image,dx,dy,region,filter))return decline("device_bounds");
         // The destination now owns the copied bytes. CPU/texture consumers use
         // the same dirty-image watches and flush path as an ordinary RSX draw.
         output.target.mapping=to.mapping;output.target.base=to.base;output.last_use=++session.resource_clock;
         session.dirty_surface(output);
         if(created){session.surfaces.push_back(std::move(*created));session.refresh_surface_watches();}
-        if(rsxgraphics::fallback_stats().enabled)++rsxgraphics::fallback_stats().paths["scaled_depth_gpu"];
+        if(rsxgraphics::fallback_stats().enabled)++rsxgraphics::fallback_stats().paths[colour_source?"scaled_colour_gpu":"scaled_depth_gpu"];
         return true;
     }
-    return false;
 }
 #endif
 static void scaled(PpuState& s,unsigned point){
@@ -953,8 +989,8 @@ static void scaled(PpuState& s,unsigned point){
     const std::int64_t u=std::int64_t(point&0xffff)*65536-(origin==1?524288:0);
     const std::int64_t v=std::int64_t(point>>16)*65536-(origin==1?524288:0);
 #ifdef ANYPS3_RSX_VK
-    if(operation==3 && !filter && dx>0 && dy>0 && u==0 && v==0 && src_format==3 && dst_format==10 &&
-       ox==0 && oy==0 && x0==0 && y0==0 && x1==ow && y1==oh && scaled_depth_gpu(s,src,dst,unsigned(dx),unsigned(dy))){
+    if(operation==3 && dx>0 && dy>0 && u==0 && v==0 && src_format==3 && dst_format==10 &&
+       ox==0 && oy==0 && x0==0 && y0==0 && x1==ow && y1==oh && scaled_depth_gpu(s,src,dst,unsigned(dx),unsigned(dy),filter!=0)){
         ::RsxPerfCounters::add(::RsxPerfCounters::blit_calls);::RsxPerfCounters::add(::RsxPerfCounters::blit_gpu);
         ::RsxPerfCounters::add(::RsxPerfCounters::blit_pixels,std::uint64_t(ow)*oh);return;
     }

@@ -18,14 +18,18 @@ public:
         // Guest coordinates stay in width/height. A visual draw can rasterize
         // into a larger attachment without changing guest viewport constants.
         unsigned raster_width=0,raster_height=0;
+        // Sample-grid draw (rsx_graphics.py Session::sample_grid): the attachments are raster_grid times larger per axis than width/height,
+        // one texel per guest sample. Only the visual half can execute it (lazy native images).
+        unsigned raster_grid=1;
         bool scale_visual=false,visual_pass=false;
         // false: this native draw allocates no occlusion queries (its pixel count is never consumed: ZPASS counting off).
         bool visibility=true;
         // true: the caller records this native draw's visual half itself (no paired draw, no native->visual sync).
+        bool visual_count=false;   // lazy native images: the visual half carries the pair's occlusion queries
         bool visual_external=false;
         // true: the draw's fragment work does not depend on the sample plane (no 0x1d7c coverage/alpha-to-coverage, no packed
         // history, no lines/points), so its visual half may rasterize as true 2x MSAA (ANYPS3_RENDER_SCALE_MSAA, graphics_ms_*).
-        bool ms_ok=false;
+        bool ms_ok=false;unsigned ms_why=0;   // ms_why: why a draw is not ms_ok (diagnostic histogram graphics_ms_why)
         // Vulkan rasterization samples of the pipeline and its render pass (1, or 2 for a visual MSAA draw/working image).
         unsigned raster_samples=1;
         VkFormat color=VK_FORMAT_R8G8B8A8_UNORM,depth=VK_FORMAT_UNDEFINED;
@@ -64,6 +68,7 @@ public:
         VkFormat format;unsigned width,height,layers;
         bool depth;std::uint64_t memory_bytes=0;
         std::shared_ptr<GraphicsImage> visual;
+        bool native_stale=false;   // graphics_lazy_native: the visual companion holds newer content than this native image (frontend state)
         // Sampled stencil-aspect array view of a depth/stencil image (graphics_stencil_input), owned here. An input alias
         // sets `borrowed` to the image whose view it presents: the alias keeps that image alive and never destroys the view.
         VkImageView stencil_array_view=VK_NULL_HANDLE;std::shared_ptr<GraphicsImage> borrowed;
@@ -169,6 +174,7 @@ public:
         std::uint64_t completion=0,frames=0;
         VkQueryPool busy_queries=VK_NULL_HANDLE;
         VkQueryPool occlusion=VK_NULL_HANDLE;unsigned visibility_count=0;std::vector<std::uint64_t> visibility;
+        std::vector<bool> visibility_scaled;   // queries counted at the visual raster (S*S samples per native one), divided at collection
         VkQueryPool queries=VK_NULL_HANDLE;unsigned query_count=0,timestamp_bits=0;float timestamp_period=0;
         std::vector<unsigned> phases;std::vector<const GraphicsPipeline*> phase_pipelines;std::vector<unsigned char> phase_visual;
         // Diagnostic (ANYPS3_RSX_VK_MARKS=1): BOTTOM_OF_PIPE timestamp chain; the time between two marks is attributed to the
@@ -889,6 +895,7 @@ public:
     std::uint64_t graphics_transfer(GraphicsBatch& b,const std::shared_ptr<GraphicsImage>& image,VkImageAspectFlags aspect,unsigned bpp,const void* data=nullptr){b.sync();
         GraphicsSite site(SiteTransfer);
         if(graphics_ms_any && image->ms){graphics_begin(b);graphics_end_pass(b);if(image->ms_current)graphics_ms_expand(b,*image);}   // a visual image itself
+        if(data)image->native_stale=false;else graphics_native_sync(b,image.get());
         graphics_begin(b);const auto bytes=std::uint64_t(image->width)*image->height*image->layers*bpp;
         const auto at=data?graphics_upload(b,data,bytes):graphics_space(b,bytes);
         graphics_barrier(b);VkBufferImageCopy copy{};copy.bufferOffset=at;copy.imageSubresource={aspect,0,0,image->layers};copy.imageExtent={image->width,image->height,1};
@@ -938,7 +945,7 @@ public:
         graphics_draw(b,s,colors,{},*vs,*fs,data,3,positions,0,0,0,1,inputs,0,UINT64_MAX,{},vs,fs);
     }
     std::shared_ptr<GraphicsImage> graphics_aspect_image(GraphicsBatch& b,const std::shared_ptr<GraphicsImage>& source,VkImageAspectFlags aspect,const std::shared_ptr<GraphicsImage>& destination={},std::shared_ptr<GraphicsBuffer>* scratch=nullptr){b.sync();
-        graphics_ms_planes(b,source.get());graphics_ms_planes(b,destination.get());
+        graphics_ms_current_planes(b,source.get());graphics_ms_current_planes(b,destination.get());
         GraphicsSite site(SiteAspect);
         const bool depth=source->depth && source->format==VK_FORMAT_D24_UNORM_S8_UINT && (aspect==VK_IMAGE_ASPECT_DEPTH_BIT || aspect==VK_IMAGE_ASPECT_STENCIL_BIT);
         const bool color=!source->depth && aspect==VK_IMAGE_ASPECT_COLOR_BIT && (source->format==VK_FORMAT_R16G16B16A16_SFLOAT || source->format==VK_FORMAT_R32G32B32A32_SFLOAT || source->format==VK_FORMAT_R32_SFLOAT);
@@ -954,6 +961,8 @@ public:
         // reinterpreted the same way after the native bytes (16-byte aligned).
         // Several words per texel would interleave subpixels; those rebuild.
         const bool visual=words==1 && source->visual && result->visual && graphics_render_scale>1;
+        const bool skip_native=visual && graphics_lazy_native() && source->native_stale;
+        if(!skip_native)graphics_native_sync(b,source.get());
         const auto visual_at=(bytes+15)&~UINT64_C(15),total=visual && !graphics_visual_aspect_draws()?visual_at+bytes*graphics_render_scale*graphics_render_scale:bytes;
         // A device-local transfer buffer permits byte-preserving depth/color
         // reinterpretation without an illegal cross-aspect vkCmdCopyImage,
@@ -967,9 +976,12 @@ public:
         VkMemoryAllocateInfo allocation{};allocation.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;allocation.allocationSize=requirements.size;allocation.memoryTypeIndex=memory_type(requirements.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         transfer->memory_bytes=requirements.size;check(vkAllocateMemory(device,&allocation,nullptr,&transfer->memory),"graphics typeless memory");check(vkBindBufferMemory(device,transfer->buffer,transfer->memory,0),"graphics typeless bind");if(scratch)*scratch=transfer;}
         graphics_begin(b);graphics_barrier(b);VkBufferImageCopy copy{};copy.imageSubresource={aspect,0,0,source->layers};copy.imageExtent={source->width,source->height,1};
+        result->native_stale=skip_native;
+        if(!skip_native){
         vkCmdCopyImageToBuffer(b.command,source->image,VK_IMAGE_LAYOUT_GENERAL,transfer->buffer,1,&copy);graphics_barrier(b);
         copy.imageSubresource.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;copy.imageExtent.width=result->width;
         vkCmdCopyBufferToImage(b.command,transfer->buffer,result->image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);graphics_barrier(b);
+        }else ++graphics_native_skips;
         if(visual){
             if(graphics_visual_aspect_draws()){graphics_visual_aspect_draw(b,source->visual,aspect,result->visual);++graphics_visual_aspect_drawn;}
             else{copy.bufferOffset=visual_at;copy.imageSubresource.aspectMask=aspect;copy.imageExtent={source->visual->width,source->visual->height,1};
@@ -994,6 +1006,7 @@ public:
     // clear commands (leading barrier/group check, vkCmdClearColorImage/vkCmdClearDepthStencilImage) in ring order with the draws, so a clear no longer waits for the
     // recorder to drain. The paired visual clear is the next job (lead=false), exactly as the inline order. Inline otherwise.
     void graphics_clear_image(GraphicsBatch& b,const std::shared_ptr<GraphicsImage>& image,const VkClearColorValue& color,float depth,unsigned stencil,VkImageAspectFlags aspects,bool lead=true){
+        if(image->visual && graphics_lazy_native()){image->native_stale=true;++graphics_native_skips;graphics_clear_image(b,image->visual,color,depth,stencil,aspects,lead);return;}
         if(draw_recorder && !in_recorder_thread() && !graphics_visual_msaa() && !b.queries && !b.marks && !b.inline_draws){
             graphics_begin(b,true);graphics_work_add(WorkClearTexels,std::uint64_t(image->width)*image->height*image->layers);b.pins.push_back(image);
             auto& job=recorder_slot();job.batch=&b;job.kind=DrawJob::Clear;job.depth=image.get();job.clear_color=color;job.clear_depth=depth;job.clear_stencil=stencil;
@@ -1040,12 +1053,16 @@ public:
         return value;}
     void graphics_copy(GraphicsBatch& b,const std::shared_ptr<GraphicsImage>& from,const std::shared_ptr<GraphicsImage>& to,bool lead=true){b.sync();
         if(from==to)return;
-        graphics_ms_planes(b,from.get());graphics_ms_planes(b,to.get());
+        const bool skip_native=graphics_lazy_native() && from->native_stale && to->visual;
+        graphics_ms_current_planes(b,from.get());graphics_ms_current_planes(b,to.get());
+        if(!skip_native)graphics_native_sync(b,from.get());
+        to->native_stale=skip_native;   // a whole-image copy
         GraphicsSite site(SiteSurfaceCopy);
         const bool rgba_compatible=(from->format==VK_FORMAT_R8G8B8A8_SRGB && to->format==VK_FORMAT_R8G8B8A8_UNORM) ||
             (to->format==VK_FORMAT_R8G8B8A8_SRGB && from->format==VK_FORMAT_R8G8B8A8_UNORM);
         if((from->format!=to->format && !rgba_compatible) || from->width!=to->width || from->height!=to->height || from->layers!=to->layers || from->depth!=to->depth)
             throw std::runtime_error("RSX graphics copy shape mismatch");
+        if(skip_native){++graphics_native_skips;graphics_copy(b,from->visual,to->visual,lead);return;}
         graphics_begin(b);graphics_group_lead(b,lead||!graphics_pair_barriers());
         for(const VkImageAspectFlags aspect:from->depth?std::vector<VkImageAspectFlags>{VK_IMAGE_ASPECT_DEPTH_BIT}:std::vector<VkImageAspectFlags>{VK_IMAGE_ASPECT_COLOR_BIT}){
             VkImageCopy c{};c.srcSubresource={aspect,0,0,from->layers};c.dstSubresource={aspect,0,0,to->layers};c.extent={from->width,from->height,1};
@@ -1122,6 +1139,9 @@ public:
             if(v && std::strcmp(v,"0") && std::strcmp(v,"1")){throw std::runtime_error("invalid ANYPS3_RENDER_SCALE_MSAA_LOAD");}
             return v && !std::strcmp(v,"1");}();
         return value && graphics_visual_msaa() && graphics_features.sampleRateShading;}
+    // Visual draws by outcome of the MSAA eligibility: ms_why bits 0..63 (0 = eligible), 64 attachment format, 65 samples a target,
+    // 66 working images not ready. PERF RENDER_SCALE_MSAA_WHY.
+    std::array<std::uint64_t,67> graphics_ms_why{};std::map<std::array<unsigned,2>,std::uint64_t> graphics_ms_rejected_formats;   // (colour, depth) VkFormat
     bool graphics_ms_any=false;   // set once any working image exists (frontend, published to the recorder through the job queue)
     // Formats whose 2-sample working image round-trips exactly through a sampled texelFetch and an attachment write.
     std::array<signed char,256> graphics_ms_format_known{};   // 0 unknown, 1 yes, -1 no (formats < 256)
@@ -1131,7 +1151,7 @@ public:
     }
     bool graphics_ms_format_query(VkFormat f,bool depth){
         const auto& l=graphics_properties.limits;if(!l.standardSampleLocations)return false;
-        const bool color=f==VK_FORMAT_R8G8B8A8_UNORM || f==VK_FORMAT_R5G6B5_UNORM_PACK16 || f==VK_FORMAT_R16G16B16A16_SFLOAT || f==VK_FORMAT_R32G32B32A32_SFLOAT || f==VK_FORMAT_R32_SFLOAT;
+        const bool color=f==VK_FORMAT_R8G8B8A8_UNORM || f==VK_FORMAT_R8G8B8A8_SRGB || f==VK_FORMAT_R5G6B5_UNORM_PACK16 || f==VK_FORMAT_R16G16B16A16_SFLOAT || f==VK_FORMAT_R32G32B32A32_SFLOAT || f==VK_FORMAT_R32_SFLOAT;
         if(depth?(f!=VK_FORMAT_D24_UNORM_S8_UINT && f!=VK_FORMAT_D16_UNORM):!color)return false;
         const auto count=VkSampleCountFlagBits(graphics_ms_samples());
         if(depth?!(l.framebufferDepthSampleCounts&l.sampledImageDepthSampleCounts&count) || (f==VK_FORMAT_D24_UNORM_S8_UINT && !(l.framebufferStencilSampleCounts&l.sampledImageStencilSampleCounts&count))
@@ -1275,6 +1295,34 @@ public:
     // Frontend hook before any non-draw access to `image` (a native image with a visual companion, a visual image, or an
     // input alias of one): its pending visual draws are recorded, then a current working image is expanded.
     void graphics_ms_planes(GraphicsBatch& b,GraphicsImage* image){
+        graphics_ms_current_planes(b,image);graphics_native_sync(b,image);
+    }
+    // ---- lazy native images (ANYPS3_RENDER_SCALE_LAZY_NATIVE=1, only with ANYPS3_RENDER_SCALE>1) ----
+    // The paired mode draws every guest draw twice: into the native images and into their visual companions. Here a paired draw,
+    // clear or copy is executed for the companions only and marks the native image stale. The companion is always current, so whatever
+    // needs native texels (readback, alias rebind, a draw without a visual half, an occlusion-counted draw) first rebuilds them:
+    // native texel (x,y) of plane n = companion texel (x*S+S/2,y*S+S/2) of plane n. Guest-visible pixels are then the
+    // higher-resolution rendering sampled at native positions, not bit-identical to scale 1; the paired mode keeps that property.
+    static bool graphics_lazy_native(){static const bool value=[]{const char* v=std::getenv("ANYPS3_RENDER_SCALE_LAZY_NATIVE");
+            if(v && std::strcmp(v,"0") && std::strcmp(v,"1")){throw std::runtime_error("invalid ANYPS3_RENDER_SCALE_LAZY_NATIVE");}
+            return v && !std::strcmp(v,"1");}();
+        return value;}
+    std::uint64_t graphics_native_syncs=0,graphics_native_sync_texels=0,graphics_native_skips=0,graphics_native_unscaled=0;std::array<std::uint64_t,16> graphics_native_sync_sites{};   // by the caller's GraphicsSite
+    void graphics_native_sync(GraphicsBatch& b,GraphicsImage* image){
+        if(image && image->borrowed)image=image->borrowed.get();
+        if(!image || !image->native_stale)return;
+        if(!image->visual)throw std::runtime_error("RSX stale native image without a visual companion");
+        ++graphics_native_sync_sites[std::min<unsigned>(graphics_site_ref(),15)];
+        b.sync();graphics_ms_current_planes(b,image);const auto& from=image->visual;
+        GraphicsSite site(SiteVisual);graphics_begin(b);graphics_barrier(b);
+        const VkImageAspectFlags aspects[2]={image->depth?VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT):VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),VK_IMAGE_ASPECT_STENCIL_BIT};
+        for(unsigned n=0;n<(image->format==VK_FORMAT_D24_UNORM_S8_UINT?2u:1u);++n){VkImageBlit c{};c.srcSubresource={aspects[n],0,0,image->layers};c.dstSubresource=c.srcSubresource;
+            c.srcOffsets[1]={int(from->width),int(from->height),1};c.dstOffsets[1]={int(image->width),int(image->height),1};
+            vkCmdBlitImage(b.command,from->image,VK_IMAGE_LAYOUT_GENERAL,image->image,VK_IMAGE_LAYOUT_GENERAL,1,&c,VK_FILTER_NEAREST);}
+        graphics_barrier(b);b.pins.push_back(image->shared_from_this());b.pins.push_back(from);
+        image->native_stale=false;++graphics_native_syncs;graphics_native_sync_texels+=std::uint64_t(image->width)*image->height*image->layers;
+    }
+    void graphics_ms_current_planes(GraphicsBatch& b,GraphicsImage* image){
         if(!graphics_ms_any || !image)return;
         b.sync();
         GraphicsImage* candidates[3]={image,image->visual.get(),image->borrowed.get()};
@@ -1323,7 +1371,7 @@ public:
         }
         [[noreturn]] void rethrow(){std::exception_ptr e;{std::lock_guard<std::mutex> lock(mutex);e=error;}std::rethrow_exception(e);}
         void run(){
-            in_recorder_thread()=true;::pthread_setname_np(::pthread_self(),"rsx-record");
+            in_recorder_thread()=true;::pthread_setname_np(::pthread_self(),"rsx-record");anyps3_slice::latency_thread();
             // ANYPS3_SAMPLE_PROFILE with role rsx also samples this thread (its driver/recording cost is RSX work).
             std::unique_ptr<anyps3_sample::Thread> sample_profile;
             if(anyps3_sample::config().selected(anyps3_sample::Role::Rsx))sample_profile=std::make_unique<anyps3_sample::Thread>(anyps3_sample::Role::Rsx);
@@ -1467,7 +1515,7 @@ public:
     // Back half of graphics_draw: descriptor set, framebuffer, render pass, dynamic state and the draw itself. Runs inline or on the
     // draw recorder thread; it only touches recorder-owned batch state (see DrawJob) and immutable objects.
     void graphics_record_draw(DrawJob& j){
-        if(j.s.visual_pass && graphics_visual_batch && !j.batch->replaying_visual){
+        if(j.s.visual_pass && graphics_visual_batch && !graphics_lazy_native() && !j.batch->replaying_visual){
             auto& b=*j.batch;b.visual_jobs.push_back(j);++b.visual_queued;
             b.visual_run_max=std::max<std::uint64_t>(b.visual_run_max,b.visual_jobs.size());
             if(b.visual_jobs.size()>=128)graphics_end_pass(b);
@@ -1498,7 +1546,7 @@ public:
         static const bool diag_no_raster=[]{const char* v=std::getenv("ANYPS3_DIAG_VISUAL_NO_RASTER");return v && !std::strcmp(v,"1");}();
         auto scissor=graphics_raster_scissor(s);if(diag_no_raster && s.visual_pass)scissor.extent={0,0};
         const auto& positions=j.positions;const float bias_constant=j.bias_constant,bias_slope=j.bias_slope,min_bounds=j.min_bounds,max_bounds=j.max_bounds;
-        const unsigned vertices=j.vertices,first_vertex=j.first_vertex,query=j.query,passes=ms_mode?1u:j.passes;const bool layered=j.layered,multiview=j.multiview,defer_planes=j.defer_planes && !ms_mode;
+        const unsigned vertices=j.vertices,first_vertex=j.first_vertex,query=j.query,passes=ms_mode?1u:j.passes;const bool layered=j.layered && !ms_mode,multiview=j.multiview && !ms_mode,defer_planes=j.defer_planes && !ms_mode;
         const std::uint64_t at=j.at,range=j.range;
         const bool timed=anyps3_perf_report();const auto t=timed?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};   // record_back_ms is a PERF statistic
         typename GraphicsBatch::DescriptorKey descriptor_key{};descriptor_key[0]=reinterpret_cast<std::uint64_t>(p.descriptors);descriptor_key[1]=range;
@@ -1603,7 +1651,9 @@ public:
             const unsigned instances=layered&&!multiview?s.samples:1;
             if(j.indexed){vkCmdBindIndexBuffer(b.command,b.data_buffer,at+j.index_offset,VK_INDEX_TYPE_UINT32);vkCmdDrawIndexed(b.command,vertices,instances,first_vertex,0,0);}
             else vkCmdDraw(b.command,vertices,instances,first_vertex,0);
-            if(query!=UINT_MAX)vkCmdEndQuery(b.command,b.occlusion,query+layer);
+            if(query!=UINT_MAX){vkCmdEndQuery(b.command,b.occlusion,query+layer);
+                // One MSAA pass counts the samples of every plane; the other planes' reserved queries complete with zero.
+                if(ms_mode)for(unsigned n=1;n<(j.multiview?s.samples:j.passes);++n){vkCmdBeginQuery(b.command,b.occlusion,query+n,0);vkCmdEndQuery(b.command,b.occlusion,query+n);}}
             graphics_mark(b,MarkDraw);
             if(defer_planes){deferred.pipeline=p.pipeline;deferred.layout=p.layout;deferred.set=set;deferred.offset=dynamic_at;deferred.dynamic=dynamic;
                 deferred.vertices=vertices;deferred.instances=instances;deferred.first_vertex=first_vertex;deferred.query=query;
@@ -1622,10 +1672,38 @@ public:
         if(ms_mode && depth && s.z.stencilTestEnable && (s.z.front.writeMask || s.z.back.writeMask))depth->ms_stencil_known=false;
         graphics_stamp(b,0,true);++b.draws;if(timed)b.record_back_ms+=resident_ms(t);
     }
+    // The visual half of a paired draw: the same draw into the companions, reading the native half's immutable slice.
+    void graphics_draw_visual_half(GraphicsBatch& b,const GraphicsState& s,const std::array<std::shared_ptr<GraphicsImage>,4>& colors,
+                       const std::shared_ptr<GraphicsImage>& depth,const std::string& vs,const std::string& fs,
+                       const std::vector<unsigned>& data,unsigned vertices,const std::array<std::array<float,2>,4>& positions,
+                       float bias_constant,float bias_slope,float min_bounds,float max_bounds,const std::array<std::shared_ptr<GraphicsImage>,20>& textures,unsigned first_vertex,std::uint64_t at,const std::array<std::shared_ptr<GraphicsBuffer>,16>& raw_textures,const std::shared_ptr<const std::string>& vs_owner,const std::shared_ptr<const std::string>& fs_owner,const std::uint8_t* tail,std::uint64_t tail_bytes,bool layered_ok,std::shared_ptr<GraphicsPipeline> paired,bool counted=false){
+        auto scaled=s;scaled.visual_count=counted;scaled.visual_pass=true;scaled.raster_width=s.width*graphics_render_scale*s.raster_grid;scaled.raster_height=s.height*graphics_render_scale*s.raster_grid;
+        std::array<std::shared_ptr<GraphicsImage>,4> visual_colors{};
+        for(unsigned i=0;i<s.colors;++i){if(!colors[i] || !colors[i]->visual)throw std::runtime_error("RSX missing visual color companion");visual_colors[i]=colors[i]->visual;}
+        if(depth && !depth->visual)throw std::runtime_error("RSX missing visual depth companion");
+        auto visual_textures=textures;for(auto& image:visual_textures)if(image && image->visual)image=image->visual;
+        if(graphics_visual_trace()){std::uint64_t taint=0;for(const auto& image:visual_textures)if(image)taint|=image->visual_taint;for(unsigned i=0;i<s.colors;++i)graphics_visual_taint(*visual_colors[i],taint,false);}
+        const auto saved_queries=graphics_last_queries;graphics_paired_pipeline=std::move(paired);
+        struct Handoff {std::shared_ptr<GraphicsPipeline>& p;~Handoff(){p.reset();}} handoff{graphics_paired_pipeline};
+        // The visual half reads the native half's immutable slice (same words and tail): no second copy, no
+        // second upload and no separate staging requirement for the pair.
+        graphics_draw(b,scaled,visual_colors,depth?depth->visual:nullptr,vs,fs,data,vertices,positions,bias_constant,bias_slope,min_bounds,max_bounds,visual_textures,first_vertex,at,raw_textures,vs_owner,fs_owner,tail,tail_bytes,layered_ok);
+        if(!counted)graphics_last_queries=saved_queries;
+    }
     std::uint64_t graphics_draw(GraphicsBatch& b,const GraphicsState& s,const std::array<std::shared_ptr<GraphicsImage>,4>& colors,
                        const std::shared_ptr<GraphicsImage>& depth,const std::string& vs,const std::string& fs,
                        const std::vector<unsigned>& data,unsigned vertices,const std::array<std::array<float,2>,4>& positions,
                        float bias_constant=0,float bias_slope=0,float min_bounds=0,float max_bounds=1,const std::array<std::shared_ptr<GraphicsImage>,20>& textures={},unsigned first_vertex=0,std::uint64_t reuse=UINT64_MAX,const std::array<std::shared_ptr<GraphicsBuffer>,16>& raw_textures={},const std::shared_ptr<const std::string>& vs_owner={},const std::shared_ptr<const std::string>& fs_owner={},const std::uint8_t* tail=nullptr,std::uint64_t tail_bytes=0,bool layered_ok=false){
+        gpu_warm_drawn=true;
+        // Lazy native images: a paired draw is executed for the companions only (skip_native), including its occlusion queries (the
+        // counts are divided by S*S at collection). Every other native draw needs current native attachments and inputs.
+        const bool native_half=!s.visual_pass && !s.raster_width && graphics_render_scale>1;
+        const bool skip_native=native_half && graphics_lazy_native() && (s.scale_visual || s.visual_external);
+        if(s.raster_grid!=1 && !s.visual_pass && !skip_native)throw std::runtime_error("RSX sample-grid draw without a lazy native image");
+        if(native_half && !skip_native && graphics_lazy_native()){
+            ++graphics_native_unscaled;
+            for(unsigned i=0;i<s.colors;++i)graphics_native_sync(b,colors[i].get());
+            graphics_native_sync(b,depth.get());for(const auto& t:textures)graphics_native_sync(b,t.get());}
         if(s.raster_width || s.raster_height){
             (void)graphics_raster_scissor(s);
             const auto& limits=graphics_properties.limits;
@@ -1648,17 +1726,27 @@ public:
         // Visual MSAA eligibility (graphics_ms_*): a plane-independent visual draw into 2-plane images it does not sample. The
         // targets are marked wanted (their next full clear creates/makes current the working images); once every target has a
         // working image the job carries the 2-sample pipeline variant and the recorder picks the mode from the image state.
+        // It takes precedence over layered/multiview planes (those rasterize and shade every plane); they remain the fallback.
         std::shared_ptr<GraphicsPipeline> ms_pipeline;
-        if(s.visual_pass && s.ms_ok && s.samples==2 && !layered && (s.colors || depth) && graphics_visual_msaa()){
+        if(s.visual_pass && !s.ms_ok && graphics_visual_msaa())++graphics_ms_why[s.ms_why?s.ms_why&63:63];
+        if(s.visual_pass && s.ms_ok && s.samples==2 && (s.colors || depth) && graphics_visual_msaa()){
             bool ok=true;
             for(unsigned i=0;i<s.colors;++i)ok=ok && colors[i]->layers==2 && graphics_ms_format(colors[i]->format,false);
             if(depth)ok=ok && depth->layers==2 && graphics_ms_format(depth->format,true);
+            const bool formats=ok;
             for(const auto& t:textures)if(t && ok){for(unsigned i=0;i<s.colors;++i)ok=ok && t!=colors[i] && t->borrowed!=colors[i];ok=ok && (!depth || (t!=depth && t->borrowed!=depth));}
+            if(!ok)++graphics_ms_why[formats?65:64];
+            if(!formats){const std::array<unsigned,2> pair{s.colors?unsigned(colors[0]->format):0u,depth?unsigned(depth->format):0u};++graphics_ms_rejected_formats[pair];}
             if(ok){bool ready=true;
                 const bool load=graphics_ms_load_on();   // the load path needs no full clear to create a working image
                 for(unsigned i=0;i<s.colors;++i){colors[i]->ms_wanted=true;if(load && !colors[i]->ms)graphics_ms_prepare(b,colors[i]);ready=ready && colors[i]->ms;}
                 if(depth){depth->ms_wanted=true;if(load && !depth->ms)graphics_ms_prepare(b,depth);ready=ready && depth->ms;}
-                if(ready){if(!pipeline->ms_variant){auto m=s;m.raster_samples=2;pipeline->ms_variant=graphics_pipeline(m,vs,fs,vs_owner,fs_owner);}ms_pipeline=pipeline->ms_variant;}}
+                if(ready){if(!pipeline->ms_variant){auto m=s;m.raster_samples=2;
+                        // Per-plane coverage tests (RSX_SAMPLE_MASK, rsx_graphics.py) write the sample mask here.
+                        if(fs.find("#ifdef RSX_SAMPLE_MASK")==std::string::npos)pipeline->ms_variant=graphics_pipeline(m,vs,fs,vs_owner,fs_owner);
+                        else{auto text=std::make_shared<std::string>(fs);text->insert(text->find('\n')+1,"#define RSX_SAMPLE_MASK 1\n");
+                            const std::shared_ptr<const std::string> masked=std::move(text);pipeline->ms_variant=graphics_pipeline(m,vs,*masked,vs_owner,masked);}}ms_pipeline=pipeline->ms_variant;}
+                ++graphics_ms_why[ready?0:66];}
         }
         // An optional tail (vertex input bytes) directly follows the words in
         // the same immutable slice; the blob addresses it past data.size()*4.
@@ -1676,10 +1764,17 @@ public:
             if(bucket<=graphics_properties.limits.maxStorageBufferRange && at+bucket<=b.capacity)range=bucket;}
         for(unsigned i=0;i<s.colors;++i)b.pins.push_back(colors[i]);
         if(depth)b.pins.push_back(depth);
-        for(const auto& image:textures)if(image)b.pins.push_back(image);
+        if(!skip_native)for(const auto& image:textures)if(image)b.pins.push_back(image);
         for(const auto& raw:raw_textures)if(raw)b.buffer_pins.push_back(raw);
         if(reuse==UINT64_MAX)graphics_upload_region(b,at,bytes);
-        const bool counted=!s.visual_pass && s.visibility;
+        if(skip_native){
+            for(unsigned i=0;i<s.colors;++i){if(!colors[i] || !colors[i]->visual)throw std::runtime_error("RSX missing visual color companion");colors[i]->native_stale=true;}
+            if(depth){if(!depth->visual)throw std::runtime_error("RSX missing visual depth companion");depth->native_stale=true;}
+            ++graphics_native_skips;++graphics_draws;graphics_last_queries=0;
+            if(s.scale_visual)graphics_draw_visual_half(b,s,colors,depth,vs,fs,data,vertices,positions,bias_constant,bias_slope,min_bounds,max_bounds,textures,first_vertex,at,raw_textures,vs_owner,fs_owner,tail,tail_bytes,layered_ok,std::move(pipeline),s.visibility);
+            return at;
+        }
+        const bool counted=s.visual_pass?s.visual_count:s.visibility;
         if(counted && b.visibility_count+s.samples>1024)throw std::runtime_error("RSX graphics visibility budget");
         const auto query=counted?b.visibility_count++:UINT_MAX;::RsxPerfCounters::add(::RsxPerfCounters::draw_layers,s.samples);
         // Layered: every sample plane is one instance of a single draw into
@@ -1697,6 +1792,7 @@ public:
             return !v || !std::strcmp(v,"1");}();
         const bool defer_planes=plane_runs && passes>1;
         if(counted)b.visibility_count+=(multiview?s.samples:passes)-1;
+        if(counted && s.visual_pass){b.visibility_scaled.resize(b.visibility_count);std::fill(b.visibility_scaled.begin()+query,b.visibility_scaled.end(),true);}
         // Keep the existing logical readback accounting at record time. The
         // submit combines these requests; it does not create new requests.
         b.status_offsets.push_back(at+28);b.download_bytes+=4;
@@ -1715,18 +1811,7 @@ public:
         if(asynchronous){b.pending_jobs.fetch_add(1,std::memory_order_relaxed);recorder_publish();}else{recorder_queue_order();graphics_record_draw(*job);}
         if(!s.visual_pass && !s.raster_width && graphics_render_scale>1 && !s.visual_external){
             if(s.scale_visual){
-                auto scaled=s;scaled.visual_pass=true;scaled.raster_width=s.width*graphics_render_scale;scaled.raster_height=s.height*graphics_render_scale;
-                std::array<std::shared_ptr<GraphicsImage>,4> visual_colors{};
-                for(unsigned i=0;i<s.colors;++i){if(!colors[i] || !colors[i]->visual)throw std::runtime_error("RSX missing visual color companion");visual_colors[i]=colors[i]->visual;}
-                if(depth && !depth->visual)throw std::runtime_error("RSX missing visual depth companion");
-                auto visual_textures=textures;for(auto& image:visual_textures)if(image && image->visual)image=image->visual;
-                if(graphics_visual_trace()){std::uint64_t taint=0;for(const auto& image:visual_textures)if(image)taint|=image->visual_taint;for(unsigned i=0;i<s.colors;++i)graphics_visual_taint(*visual_colors[i],taint,false);}
-                const auto saved_queries=graphics_last_queries;graphics_paired_pipeline=std::move(paired);
-                struct Handoff {std::shared_ptr<GraphicsPipeline>& p;~Handoff(){p.reset();}} handoff{graphics_paired_pipeline};
-                // The visual half reads the native half's immutable slice (same words and tail): no second copy, no
-                // second upload and no separate staging requirement for the pair.
-                graphics_draw(b,scaled,visual_colors,depth?depth->visual:nullptr,vs,fs,data,vertices,positions,bias_constant,bias_slope,min_bounds,max_bounds,visual_textures,first_vertex,at,raw_textures,vs_owner,fs_owner,tail,tail_bytes,layered_ok);
-                graphics_last_queries=saved_queries;
+                graphics_draw_visual_half(b,s,colors,depth,vs,fs,data,vertices,positions,bias_constant,bias_slope,min_bounds,max_bounds,textures,first_vertex,at,raw_textures,vs_owner,fs_owner,tail,tail_bytes,layered_ok,std::move(paired));
             }else{
                 for(unsigned i=0;i<s.colors;++i)graphics_visual_sync(b,colors[i],"draw_unscaled");
                 if(depth)graphics_visual_sync(b,depth,"draw_unscaled");
@@ -1753,6 +1838,7 @@ public:
         if(draw_recorder && !in_recorder_thread()){if(!deferred)recorder_queue_order();}else b.sync();
         if(b.failed)throw std::runtime_error("RSX graphics batch poisoned");
         if(!b.recording)return b.completion;
+        gpu_warm_note();
         if(deferred){
             if(graphics_serial==UINT64_MAX)throw std::runtime_error("RSX graphics timeline exhausted");
             const std::uint64_t value=graphics_serial+1;auto& job=recorder_slot();job.batch=&b;job.kind=DrawJob::Submit;job.at=value;
@@ -1918,6 +2004,7 @@ public:
             graphics_serial=value;b.completion=value;b.submitted=true;++b.submissions;completion_watch(value);return value;
         }catch(...){if(!queued)b.failed=true;else b.submit_failed=true;throw;}
     }
+    std::uint64_t graphics_submitted()const{return graphics_serial;}   // value of the newest submission (also a queued one)
     std::uint64_t graphics_completed(){::RsxPerfCounters::add(::RsxPerfCounters::timeline_polls);std::uint64_t value=0;check(vkGetSemaphoreCounterValue(device,graphics_timeline,&value),"graphics timeline counter");return value;}
     bool graphics_collect(GraphicsBatch& b,bool wait=true){
         if(!wait && b.submitted && b.pending_jobs.load(std::memory_order_acquire) && !recorder_failed())return false;   // its Submit job is still queued: not complete
@@ -1987,6 +2074,15 @@ public:
             b.visual_queued=b.visual_drains=b.visual_run_max=0;
             if(b.frames && graphics_render_scale>1 && graphics_profile_frames%120==0)
                 std::fprintf(stderr,"PERF RENDER_SCALE scale=%u visual_draws=%llu native_copies=%llu host_invalidations=%llu queued=%llu drains=%llu max_run=%llu history_copies=%llu history_texels=%llu\n",graphics_render_scale,(unsigned long long)graphics_visual_draws,(unsigned long long)graphics_visual_native_copies,(unsigned long long)graphics_visual_host_invalidations,(unsigned long long)graphics_visual_queued_total,(unsigned long long)graphics_visual_drains_total,(unsigned long long)graphics_visual_run_max,(unsigned long long)graphics_visual_history_copies,(unsigned long long)graphics_visual_history_texels);
+            if(b.frames && graphics_profile_frames%120==0 && gpu_warm)std::fprintf(stderr,"PERF GPU_WARM dispatches=%llu busy_ns=%llu\n",(unsigned long long)gpu_warm->dispatches.load(std::memory_order_relaxed),(unsigned long long)gpu_warm->busy_ns.load(std::memory_order_relaxed));
+            if(b.frames && graphics_render_scale>1 && graphics_profile_frames%120==0 && graphics_lazy_native()){
+                std::fprintf(stderr,"PERF LAZY_NATIVE skips=%llu unscaled_draws=%llu syncs=%llu sync_texels=%llu sites=",(unsigned long long)graphics_native_skips,(unsigned long long)graphics_native_unscaled,(unsigned long long)graphics_native_syncs,(unsigned long long)graphics_native_sync_texels);
+                for(auto n:graphics_native_sync_sites)std::fprintf(stderr,"%llu,",(unsigned long long)n);
+                std::fputc('\n',stderr);}
+            if(b.frames && graphics_render_scale>1 && graphics_profile_frames%120==0 && graphics_visual_msaa()){
+                std::fprintf(stderr,"PERF RENDER_SCALE_MSAA_WHY");for(unsigned n=0;n<67;++n)if(graphics_ms_why[n])std::fprintf(stderr," %u:%llu",n,(unsigned long long)graphics_ms_why[n]);
+                for(const auto& [f,n]:graphics_ms_rejected_formats)std::fprintf(stderr," formats(%u,%u):%llu",f[0],f[1],(unsigned long long)n);
+                std::fputc('\n',stderr);}
             if(b.frames && graphics_render_scale>1 && graphics_profile_frames%120==0 && graphics_visual_msaa())
                 std::fprintf(stderr,"PERF RENDER_SCALE_MSAA images=%llu clears=%llu draws=%llu plane_draws=%llu expands=%llu bit_expands=%llu loads=%llu\n",(unsigned long long)graphics_ms_images.load(),(unsigned long long)graphics_ms_clears.load(),
                     (unsigned long long)graphics_ms_draws.load(),(unsigned long long)graphics_ms_plane_draws.load(),(unsigned long long)graphics_ms_expands.load(),(unsigned long long)graphics_ms_bit_expands.load(),(unsigned long long)graphics_ms_loads.load());
@@ -1999,6 +2095,7 @@ public:
                 std::fprintf(stderr,"PERF RENDER_SCALE_SYNC reason=%s count=%llu pixels=%llu\n",r.name.c_str(),(unsigned long long)r.count,(unsigned long long)r.pixels);
             b.visibility.resize(b.visibility_count);
             if(b.visibility_count)check(vkGetQueryPoolResults(device,b.occlusion,0,b.visibility_count,b.visibility.size()*8,b.visibility.data(),8,VK_QUERY_RESULT_64_BIT),"graphics visibility results");
+            for(std::size_t n=0;n<b.visibility_scaled.size();++n)if(b.visibility_scaled[n]){const std::uint64_t cell=std::uint64_t(graphics_render_scale)*graphics_render_scale;b.visibility[n]=(b.visibility[n]+cell-1)/cell;}   // nonzero stays nonzero
             return true;
         }catch(...){b.failed=true;throw;}
     }
@@ -2053,7 +2150,7 @@ public:
         b.pipeline_pins.clear();b.pins.clear();b.buffer_pins.clear();b.compute_pins.clear();
         check(vkResetFences(device,1,&b.fence),"graphics reset fence");
         b.upload_wait=0;
-        b.used=0;b.status_offsets.clear();b.visual_status_offsets.clear();b.paired_status_offsets.clear();b.uploads.clear();b.completion=0;b.frames=0;b.signal=VK_NULL_HANDLE;b.visibility_count=0;b.visibility.clear();b.query_count=0;b.phases.clear();b.phase_pipelines.clear();b.phase_visual.clear();
+        b.used=0;b.status_offsets.clear();b.visual_status_offsets.clear();b.paired_status_offsets.clear();b.uploads.clear();b.completion=0;b.frames=0;b.signal=VK_NULL_HANDLE;b.visibility_count=0;b.visibility.clear();b.visibility_scaled.clear();b.query_count=0;b.phases.clear();b.phase_pipelines.clear();b.phase_visual.clear();
         b.state_versions.fill(0);b.state_offsets.fill(0);
         if(draw_recorder && !in_recorder_thread()){auto& job=recorder_slot();job.batch=&b;job.kind=DrawJob::Reset;b.pending_jobs.fetch_add(1,std::memory_order_relaxed);recorder_publish();}
         else graphics_reset_commands(b);

@@ -9,6 +9,7 @@ private:
         VkSurfaceKHR surface=VK_NULL_HANDLE;VkSwapchainKHR swapchain=VK_NULL_HANDLE;
         std::vector<VkImage> images;VkExtent2D extent{};
         VkFence acquire=VK_NULL_HANDLE;std::vector<VkSemaphore> present_ready;
+        unsigned held_index=UINT32_MAX;   // acquired and rendered, vkQueuePresentKHR still to come (see present_held)
         int (*init)(unsigned)=nullptr;void (*quit)(unsigned)=nullptr;
         void* (*create)(const char*,int,int,int,int,unsigned)=nullptr;
         void (*destroy_window)(void*)=nullptr;void (*resize)(void*,int,int)=nullptr;void (*show)(void*)=nullptr;
@@ -115,7 +116,8 @@ private:
             VkSemaphoreCreateInfo sem{};sem.sType=VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
             for(auto& semaphore:present_ready)check(vkCreateSemaphore(vk.device,&sem,nullptr,&semaphore),"present image semaphore");
         }
-        void display(GraphicsBatch& b,const std::shared_ptr<GraphicsImage>& source,unsigned w,unsigned h,bool sync,bool async){b.sync();
+        void display(GraphicsBatch& b,const std::shared_ptr<GraphicsImage>& source,unsigned w,unsigned h,bool sync,bool async,bool hold){b.sync();
+            if(held_index!=UINT32_MAX)throw std::runtime_error("SDL Vulkan present while an earlier flip is still held");
             vk.graphics_ms_planes(b,source.get());
             configure(w,h,sync);poll();unsigned index=0;
             VkFormatProperties source_properties{};vkGetPhysicalDeviceFormatProperties(vk.physical,source->format,&source_properties);
@@ -159,8 +161,14 @@ private:
             // IMAGE. A submit fence/QueueWaitIdle alone cannot prove that the
             // presentation engine consumed a previous frame's semaphore.
             const auto ready=present_ready.at(index);b.signal=ready;if(async)vk.graphics_submit(b);else vk.graphics_finish(b);
+            held_index=index;if(!hold)present_held();
+        }
+        // Second half of display(): hands the rendered image to the presentation engine. A held flip calls it at its vblank.
+        void present_held(){
+            if(held_index==UINT32_MAX)return;
+            const unsigned index=std::exchange(held_index,UINT32_MAX);const auto ready=present_ready.at(index);
             VkPresentInfoKHR pi{};pi.sType=VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;pi.waitSemaphoreCount=1;pi.pWaitSemaphores=&ready;pi.swapchainCount=1;pi.pSwapchains=&swapchain;pi.pImageIndices=&index;
-            result=vkQueuePresentKHR(vk.queue,&pi);
+            const auto result=vkQueuePresentKHR(vk.queue,&pi);
             if(result!=VK_SUBOPTIMAL_KHR && result!=VK_ERROR_OUT_OF_DATE_KHR)check(result,"queue present");
             if(result!=VK_SUCCESS)width=0;
         }
@@ -171,15 +179,16 @@ private:
         graphics_wsi=std::make_unique<GraphicsWsi>(*this);return graphics_wsi->open();
     }
 public:
-    void graphics_present(GraphicsBatch& b,const std::shared_ptr<GraphicsImage>& image,unsigned w,unsigned h,bool vsync,bool async=false){b.sync();
+    void graphics_present(GraphicsBatch& b,const std::shared_ptr<GraphicsImage>& image,unsigned w,unsigned h,bool vsync,bool async=false,bool hold=false){b.sync();
         if(!graphics_wsi)throw std::runtime_error("Vulkan presentation was not initialized");
         b.pins.push_back(image);
         if(image->visual && graphics_visual_trace()){static std::uint64_t presents=0;
             if(presents++%120==0)std::fprintf(stderr,"RENDER_SCALE_PRESENT presents=%llu native=%ux%u taint=%s\n",(unsigned long long)presents,image->width,image->height,graphics_visual_taint_names(image->visual->visual_taint).c_str());}
         ++graphics_visual_epoch;
-        if(image->visual)graphics_wsi->display(b,image->visual,image->visual->width,image->visual->height,vsync,async);
-        else graphics_wsi->display(b,image,w,h,vsync,async);
+        if(image->visual)graphics_wsi->display(b,image->visual,image->visual->width,image->visual->height,vsync,async,hold);
+        else graphics_wsi->display(b,image,w,h,vsync,async,hold);
     }
+    void graphics_present_held(){if(graphics_wsi)graphics_wsi->present_held();}
 private:
 #endif
 '''

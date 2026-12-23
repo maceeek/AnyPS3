@@ -199,7 +199,8 @@ class VshUiTests(unittest.TestCase):
             'savedata_vsh::request(s,' + vector(opn) + ');assert(d.opened && d.replies.size()==1);d.replies.clear();' +
             'savedata_vsh::request(s,' + vector(write) + ');assert(d.writing && d.replies.size()==1);d.replies.clear();' +
             'savedata_vsh::raw_write(d,B{88,89,90},true);assert(d.replies.size()==1);d.replies.clear();' +
-            'savedata_vsh::request(s,' + vector(abort) + ');assert(d.replies.size()==1 && d.owner==0);d.replies.clear();' + r'''
+            'savedata_vsh::request(s,' + vector(abort) + ');assert(d.replies.empty() && d.owner && d.committing);'
+            'while(d.replies.empty()){savedata_vsh::poll_commit(s);std::this_thread::yield();}assert(d.replies.size()==1 && d.owner==0);d.replies.clear();' + r'''
  assert(savedata_vsh::read(root/"BCES00511_SLOT2/DATA.BIN")==B({88,89,90}));
  assert(savedata_vsh::read(original/"DATA.BIN")==B({65,66,67}));
  assert(s.events.queues[0].data.empty() && s.events.queues[1].data.empty());

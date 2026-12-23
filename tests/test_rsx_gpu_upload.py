@@ -71,7 +71,7 @@ static void upload_cache(){
  std::puts("PASS raw upload cache, alias write, retained pointer and resident image");
 }
 static void raw_formats(){
- auto device=std::make_unique<NativeVulkan>();
+ std::unique_ptr<NativeVulkan,NativeVulkanDelete> device=std::make_unique<NativeVulkan>();
  for(unsigned f:{0x81u,0x82u,0x83u,0x84u,0x85u,0x86u,0x87u,0x88u,0x8bu,0x8du,0x8eu,0x8fu,0x90u,0x91u,0x92u,0x93u,0x94u,0x95u,0x97u,0x98u,0x99u,0x9au,0x9bu,0x9cu,0x9du,0x9eu,0x9fu}){
   PpuState cpu,gpu;for(auto* s:{&cpu,&gpu}){setup_draw(*s,8,8,32,false);texture_fp(*s);auto& R=s->rsx.registers;
    R[0x1a04]=0x00010029|((f|0x20u)<<8);R[0x1a18]=0x00040004;R[0x1840]=64;R[0x1a14]=0x01010000;
@@ -113,7 +113,7 @@ static void bc_oracles(){
  std::puts("PASS fixed BC2/BC3 color and both alpha interpolation modes use GPU arithmetic with no native BC precision dependency");
 }
 static void raw_attributes(){
- auto device=std::make_unique<NativeVulkan>();
+ std::unique_ptr<NativeVulkan,NativeVulkanDelete> device=std::make_unique<NativeVulkan>();
  for(unsigned type:{1u,2u,3u,4u,5u,6u,7u})for(unsigned frequency:{0u,2u}){
   PpuState cpu,gpu;for(auto* s:{&cpu,&gpu}){setup_draw(*s,16,8,64,false);texture_fp(*s);auto& R=s->rsx.registers;
    // UV attributes exercise all formats, compressed signed 11/11/10 and divisor/modulo.

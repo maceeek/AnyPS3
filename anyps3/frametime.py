@@ -31,7 +31,7 @@ kind  name        thread       fields
  1  PostFifo     main         a=PUT seen, b=budget
  2  FifoRun      rsx worker   span; a=draws processed, c=flips counter after, d=ns from the last PostFifo to the start
  3  Vblank       rsx worker   a=tick number, b=lateness ns (publication - ideal tick), c=event flags
- 4  FlipReq      rsx worker   a=display id, b=mode (2 = vsync), c=vblank ticks seen so far, d=0
+ 4  FlipReq      rsx worker   a=display id, b=mode (2 = vsync), c=vblank ticks seen so far, d=guest PPU instructions so far (last scheduler exit)
  5  FlipVsync    rsx worker   span (the vsync wait), a=deadline ns, c=ticks at deadline
  6  FlipAsync    rsx worker   a=1 async present queued / 0 synchronous fallback, c=display id
  7  GpuSubmit    rsx worker   a=completion id, b=pending draws, c=labels, d=reason (first 8 chars, ASCII little endian)
@@ -49,7 +49,10 @@ kind  name        thread       fields
 19  Switch       main         a=from guest thread, b=to guest thread, c=next pc
 20  EventPub     rsx worker   a=event queue id, b=event name, c=flags
 21  WorkerWait   rsx worker   span: a=completion id & c=1 (blocking GPU collect, >= 20 us) or a=packed reason & c=2/3 (flush with/without download, >= 100 us)
-22  Mark         any          user marker (tests)
+22  Mark         any          user marker (tests); 0x564b00xx = a Vulkan call >= 50 us (rsx_vk_resources.py); 0x564b01xx = spans for stalls that no
+                              other kind explains: 00 a FIFO run >= 2 ms (ANYPS3_FRAMETIME_DETAIL=1: c=thread CPU ns, d=minor faults<<32|voluntary
+                              <<16|involuntary context switches), 01 a reader waited at the closed admission gate, 02 a raw permit was held
+                              >= 200 us (c=holder: return address in the program image), 03 a raw permit waited for readers, 04 fragment source text built
 23  LeaseWait    any guest    span (a CPU/SPU guest access waits outside admission, SPUPUT): a=guest EA, c=reason|write<<8
                               (1 owner coherence RPC because the page broker refused admission, 2 owner RPC because the span is
                               synchronously watched, 3 page-broker wait_change after a refusal), d=size
@@ -63,6 +66,7 @@ CPP = r'''
 #define ANYPS3_FRAMETIME_DEFINED
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/resource.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <time.h>
@@ -150,6 +154,28 @@ struct Span {
         kind(k),a(a_),c(c_),d(d_),t0(enabled_fields(k,c_)?now():0),min_ns(min){}
     ~Span(){if(!t0)return;const auto t1=now();if(t1-t0>=min_ns)put(t0,kind,a,t1-t0,c,d);}
     Span(const Span&)=delete;Span& operator=(const Span&)=delete;
+};
+// Return address as an offset in the program image (nm/addr2line), independent of the load address.
+#if defined(__ELF__)
+extern "C" [[gnu::weak,gnu::visibility("hidden")]] const char __ehdr_start[];
+#define ANYPS3_FT_CALLER() (reinterpret_cast<std::uintptr_t>(__builtin_return_address(0))-reinterpret_cast<std::uintptr_t>(anyps3_ft::__ehdr_start))
+#else
+#define ANYPS3_FT_CALLER() reinterpret_cast<std::uintptr_t>(__builtin_return_address(0))
+#endif
+// ANYPS3_FRAMETIME_DETAIL=1 (diagnostic): what a long span consisted of. Two getrusage calls per span, so never on by default.
+inline bool detail(){static const bool v=[]{const char* t=std::getenv("ANYPS3_FRAMETIME_DETAIL");return on && !flips_only && t && !std::strcmp(t,"1");}();return v;}
+struct UsageSpan {
+#if defined(__linux__)
+    std::uint32_t code;std::uint64_t min_ns,t0;rusage before;
+    static std::uint64_t cpu(const rusage& r){return (std::uint64_t(r.ru_utime.tv_sec)+std::uint64_t(r.ru_stime.tv_sec))*1000000000ull+(std::uint64_t(r.ru_utime.tv_usec)+std::uint64_t(r.ru_stime.tv_usec))*1000ull;}
+    UsageSpan(std::uint32_t c,std::uint64_t min):code(c),min_ns(min),t0(detail()?now():0){if(t0)::getrusage(RUSAGE_THREAD,&before);}
+    ~UsageSpan(){if(!t0)return;const auto t1=now();if(t1-t0<min_ns)return;
+        rusage after;::getrusage(RUSAGE_THREAD,&after);const auto low=[](long v){return std::uint64_t(v>0xffff?0xffff:v);};
+        put(t0,Mark,0x564b0000u|code,t1-t0,cpu(after)-cpu(before),std::uint64_t(after.ru_minflt-before.ru_minflt)<<32|low(after.ru_nvcsw-before.ru_nvcsw)<<16|low(after.ru_nivcsw-before.ru_nivcsw));}
+#else
+    UsageSpan(std::uint32_t,std::uint64_t){}
+#endif
+    UsageSpan(const UsageSpan&)=delete;UsageSpan& operator=(const UsageSpan&)=delete;
 };
 // Wrap a closure that another thread executes: records the queue wait (post -> start) and the execution time.
 inline std::function<void()> wrap(std::uint32_t kind,std::uint64_t a,std::function<void()> f){
