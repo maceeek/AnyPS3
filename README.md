@@ -61,12 +61,12 @@ curl -fsSL https://raw.githubusercontent.com/maceeek/AnyPS3/main/scripts/install
 
 **4. Import, build and play:**
 
-1. Choose **Import ISO** and select your disc image. The wizard explains the [keys](docs/manager/README.md#key-setup) it needs.
-2. Wait for the import and the build. You can follow them in **Jobs**, and they continue if you close the app.
+1. Choose **Import game…** and select your disc image. The wizard explains the [keys](docs/manager/README.md#key-setup) it needs.
+2. Wait for the import and the build. The game page shows the progress, and they continue if you close the app.
 3. Select the game and choose **Play**.
 
-For 1440p, set the internal rendering resolution to 2× in the video settings; the default is native 720p. 1080p is not available yet. Audio can be turned off in the audio settings. The game places its threads on the
-processor by itself; leave the CPU set empty unless you want to limit it.
+For 1440p, choose it under **Settings → Resolution**; the default is native 720p. 1080p is not available yet. Audio can be turned off in the audio settings. The game places its threads on the
+processor by itself; leave processor use on **Automatic** unless you want to limit it.
 
 **Update:** run the install command again, reopen the app and choose **Rebuild**. Your saves are kept.
 

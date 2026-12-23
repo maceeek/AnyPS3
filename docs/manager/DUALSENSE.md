@@ -1,8 +1,10 @@
 # DualSense, SIXAXIS and rumble through SDL2
 
 PADMOTION, 2026-10-21. Status: **verified by native fake-SDL and virtual-controller
-regressions**, **derived from the references below**, **unverified on a physical
-controller or in the original game**. This task builds no game and measures no FPS.
+regressions**, **derived from the references below**. Physical input:
+a physical controller has been used in the game and worked, **confirmed by the
+user on 2026-12-23**; the model and connection type were not stated.
+Motion, rumble and the PS button on a physical controller in the game remain **unverified**. This task builds no game and measures no FPS.
 
 ## SDL requirements and input path
 
@@ -152,15 +154,16 @@ with `settings set input.rumble false`. It exports `ANYPS3_PAD_RUMBLE=0/1` only
 when the selected build contains that setting. With it disabled, GetInfo2 omits
 actuator support and guest actuator requests return unsupported. The explicit
 manager Rumble test is a separate diagnostic. The
-[controller screen](../../anyps3_gui/app.py) shows name/GUID/serial/battery,
-Rumble and Motion (accelerometer + gyro) capabilities, and live raw button/axis
-arrays (including PS at button index 5). It marks custom port assignment,
-remapping and dead zones unavailable; default SDL mapping remains active.
+[controller screen](../../anyps3_gui/controllers.py) shows name/GUID/serial/battery,
+Vibration and Motion sensors (accelerometer + gyro) capabilities, and a live test in
+words with the raw button/axis arrays on request (including PS at button index 5). It says
+that the button layout cannot be changed yet; default SDL mapping remains active.
 Existing compiled game artifacts do not gain runtime functionality until their owner rebuilds them.
 
 Reproducible scoped commands, logs, test-source hashes and mutation results are
 in [the PADMOTION evidence](../archive/manager/evidence/padmotion/README.md). Tests use an
 isolated fake SDL shared library or SDL virtual devices, never a physical rumble
 probe. All processes force dummy/null audio; the Qt checks run offscreen.
-Physical USB/Bluetooth behavior, calibration quality, actual game motion/rumble
-usage, and menu navigation with a physical gamepad remain unverified.
+The user confirmed on 2026-12-23 that a physical controller works in the game, without
+stating the model or connection. USB/Bluetooth differences, calibration quality, actual
+game motion/rumble usage and the PS button on a physical DualSense remain unverified.

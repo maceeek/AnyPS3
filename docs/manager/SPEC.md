@@ -19,7 +19,7 @@ Everything else is a requirement or a proposal.
    - **No forcing GPU clocks or power settings.**
    - **Kill by PID**, never with `pkill -f`.
 3. Project goal context: the original Ratchet & Clank: A Crack in Time (BCES00511) reaches its menu and a level with the virtual pad. Native resolution holds 60 FPS (build 706, 2026-10-21); 1440p walks at ~40 FPS (build 1031, 2026-10-27).
-   - **Physical gamepad navigation is still unverified.** It is part of the project's completion criterion, and section 8 closes it.
+   - **A physical controller works in the game: confirmed by the user on 2026-12-23.** The model, the connection type and the DualSense extras (motion, rumble, PS button) were not stated and stay unverified. Section 8.3 describes the recorded acceptance.
    - **Only this title has a profile** (`profiles/ratchet-acit.json`). Any other disc is expected to stop explicitly somewhere. The manager must never claim compatibility it has not observed.
 4. **Path ownership.** Performance work on the runtime (`anyps3/rsx_*`, `spu_*`, `par_*`) runs in parallel on other branches.
    - The manager and GUI live in **new top-level packages** and do not edit `anyps3/`. The one exception is the `--extra-flags` option in `anyps3/native_build.py` (section 5).
@@ -307,7 +307,7 @@ The GUI shows a guest STOP prominently with its reason and log excerpt. It is no
   sensor bits are advertised per device that supports them. See [DUALSENSE.md](DUALSENSE.md).
 - **Evidence and diagnostics.**
   - Menu and level evidence so far uses the diagnostic SDL virtual pad (`local/ratchet/tools/virtual_pad.py`) or a uinput pad (`uinput_pad.py`).
-  - **No physical controller has been verified in the game.**
+  - A physical controller was used in the game and worked (confirmed by the user on 2026-12-23, no recorded evidence). Its model and connection type were not stated.
   - `ANYPS3_PAD_TRACE=1` logs every reported pad state.
 
 ### 8.2 Requirements
@@ -340,7 +340,9 @@ The GUI shows a guest STOP prominently with its reason and log excerpt. It is no
   - Native regression tests with independent expectations for mapping, dead zones, port assignment, actuator advertisement, and rumble values sent to an SDL virtual controller. Extend `tests/test_native_pad.py`; SDL virtual joysticks are already used by `virtual_pad.py self-test`.
   - The runtime part (P2–P7) changes `anyps3/native_pad.py`. It is a separate work package on its own branch, with a fresh game build and a real run per `AGENTS.md`.
 
-### 8.3 Acceptance with physical controllers (closes the project's open gamepad criterion)
+### 8.3 Acceptance with physical controllers (recorded evidence)
+
+The user confirmed on 2026-12-23 that a physical controller works in the game. Not covered by that: which model, USB or Bluetooth, and motion, rumble and the PS button.
 
 With a real **Xbox-class controller** and, separately, a **DualSense** (USB and Bluetooth):
 1. Launch Ratchet through the manager.
@@ -367,6 +369,8 @@ Settings are **layered**: built-in defaults, then global `settings.json`, then p
 - flags: `advanced`, `diagnostic`, `experimental`;
 - for runtime switches, the environment variable it maps to.
 
+Presentation metadata (`label`, `description`, `group_label`, `choice_labels`, `unit`, `automatic`, `manual_help`, `status`) comes from `settings_text.py` and does not change keys, values or defaults.
+
 **The GUI renders settings generically from this schema** and has no hard-coded knowledge of keys. New runtime switches then need only a manager change.
 
 Runtime switches change between builds. At build time the manager records which `ANYPS3_*` variables the snapshot's sources read; a scan of `getenv("ANYPS3_…")` strings is enough. The schema marks a switch **unavailable for the active build** instead of passing a variable the build ignores.
@@ -379,11 +383,15 @@ Initial groups and keys (defaults in brackets are this PC's current practice, fo
 | **Build** | jobs [12]; translate memory max [12G]; compile memory max [24G]; compile CPU set [all; this PC 6-11,18-23]; keep intermediates [off]; object cache size limit |
 | **Performance (launch)** | game memory max [24G]; swap max [0]; game CPU set [all]; RSX worker [on]; SPU threads [on]; `ANYPS3_RSX_THREADS`; `ANYPS3_RSX_MEMORY_CACHE_MB`; timer slack (`ANYPS3_TIMER_SLACK_NS`); present mode; FPS overlay or log [on] |
 | **Experimental** | switches from current performance branches when present in the build: `ANYPS3_RSX_HOST_DRAIN`, `ANYPS3_RSX_FLIP_EARLY`, `ANYPS3_RSX_RECORDER` (asynchronous recorder: **off**, known teal-frame issue) |
-| **Video** | window mode and size (after the 6.3 runtime follow-up) |
+| **Video** (shown as "Picture") | Resolution (`video.render_scale`); present mode; window mode and size (no runtime reads `ANYPS3_WINDOW_*`: hidden, disabled under advanced, until the 6.3 follow-up) |
 | **Audio** | Enable game audio (`audio.enabled`) [on], editable globally, per title and per launch |
 | **Input** | section 8 |
 | **Saves** | backup before run [on]; keep N [10]; include game data [off] |
 | **Diagnostics** (hidden by default) | Vulkan validation, frame capture stride (`ANYPS3_FRAME_DIR`, `ANYPS3_FRAME_STRIDE`), `ANYPS3_PAD_TRACE`, SPU/RSX trace switches |
+
+**Resolution (user request 2026-12-23).** Offered as Native (720p), 1440p, 4K (2160p) and 2880p, stored as `video.render_scale` 1–4. 1080p needs a factor of 1.5, which the runtime does not accept, so it is not offered. The choices are one list, `RESOLUTIONS`.
+
+**CPU placement (user request 2026-12-23)** is decided by the runtime for the hardware it runs on. Empty `run.cpus` means automatic. The manager only describes the detected L3 groups (`cpu_layout.py`, same rules as the runtime's `host_slice.py`); it neither places threads nor stores a detected value.
 
 **Game audio (user decision 2026-10-21, supersedes the audible lock).**
 `audio.enabled` defaults to **true** and is a normal GUI Audio setting with global,
@@ -401,36 +409,30 @@ The **memory settings** are the systemd `MemoryMax` values for translation, comp
 
 ## 10. GUI (Qt 6)
 
+Revised 2026-12-23 after a usability audit. [README.md](README.md#main-window) lists where everything is.
+
+Principles:
+- One obvious next step. The game page says in words what state the game is in and highlights one button.
+- Plain words first. Codes, ids, paths and raw events stay reachable (Details, Technical details, Session details, Show raw events).
+- Problems appear where they belong: at the setting, on the game page, or in one banner with advice and an action.
+
 Screens:
 
-1. **Library:** a grid or list with ICON0, title, title id, version and status.
-   - Status values: incomplete, building, built, verified-boot, verified-play, stale, failed.
-   - Also: the profile's compatibility note, last played, play time. PIC1 is the background on selection.
-2. **Import wizard:**
-   1. choose ISO;
-   2. identity and free-space check;
-   3. firmware source (library, disc's PS3_UPDATE, file);
-   4. keys (only when missing);
-   5. confirm;
-   6. progress per stage with the job log;
-   7. build progress.
-
+1. **Empty library:** the three steps to a playable game and the import button; the progress of a first import.
+2. **Library:** list with ICON0, title and state in words. **Game page:** PIC/ICON, last played, play time; action card (Play/Stop/Build/Rebuild/Continue import/Cancel, progress, staleness reason, last failure).
+   - **Saved games**, **Settings** (overrides), **Play history**, **Builds** tabs.
+3. **Import wizard:** disc image; identity and free-space check; keys (cannot continue while a needed one is missing; external firmware under more options); confirm. Progress is on the game page, not in the wizard.
    Closing the GUI does not cancel the job.
-3. **Title page:**
-   - Play/Stop;
-   - active build with status and staleness reason, a "Rebuild" button with a reason field;
-   - **Builds** tab: history, activate/rollback, pin, prune, logs;
-   - **Saves** tab: list, backup now, restore, export/import;
-   - **Runs** tab: history with FPS summary, STOP reason and log viewer;
-   - **Settings** tab: per-title overrides.
-4. **Jobs panel:** running and finished jobs, progress, cancel, open log.
-5. **Settings:** generated from the schema, with tabs per group. The Diagnostics and Experimental groups sit behind an "advanced" toggle.
-6. **Controllers:** connected devices (`pads list`), live input view (`pads monitor`), port assignment by drag and drop, mapping editor, dead-zone sliders with live preview, rumble test.
+4. **Activity:** running and finished jobs, progress log, cancel, open log, clean up.
+5. **Settings:** generated from the schema, one page with sections and search; changes are saved immediately, one CLI write at a time. Advanced, diagnostic, experimental and unavailable switches sit behind "Show advanced settings".
+6. **Controllers:** connected devices (`pads list`), live test (`pads monitor`), vibration test. Port assignment, mapping editor and dead zones follow with P2/P3.
 
 Behaviour:
-- Never block the UI thread. Every CLI call is a `QProcess`.
-- Show CLI error messages verbatim, with the error code.
+- Never block the UI thread. Every CLI call is a `QProcess`. The one exception is closing: pending settings writes are finished first (at most 2 s each).
+- Show a readable headline and advice; keep the CLI error message verbatim, with the error code, in Details. A cancellation by the user is not an error.
+- Confirm what stops work or cannot be undone.
 - Tolerate unknown JSON fields.
+- Colours and sizes derive from the desktop palette and font, light and dark.
 - Remember window geometry with `QSettings`. That is the only GUI-owned state.
 
 Later (not v1): controller navigation of the GUI itself (big-picture mode).

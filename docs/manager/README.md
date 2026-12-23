@@ -15,7 +15,7 @@ curl -fsSL https://raw.githubusercontent.com/maceeek/AnyPS3/main/scripts/install
 Rerun the installation command to update from `main`, then reopen the GUI. Installation is per-user;
 no sudo or virtual-environment activation is needed. The installer checks Python, Qt and game profiles
 before switching the app to a new source snapshot. Old snapshots remain available to existing jobs.
-App updates preserve game builds and saves; choose **Rebuild** to use a newer runtime for a title.
+App updates preserve game builds and saves; choose **Rebuild…** to use a newer runtime for a title.
 
 The installed app uses `$XDG_DATA_HOME/anyps3-app` (default `~/.local/share/anyps3-app`),
 a separate library at `$XDG_DATA_HOME/anyps3-library`, and preferences under
@@ -75,7 +75,11 @@ PySide6 is optional for CLI-only installations.
 
 ## First title
 
-Use **Import ISO**, or adopt an existing Ratchet setup with **Adopt Ratchet**.
+Use **Import game…**, or adopt an existing Ratchet setup with **Use an existing
+Ratchet setup…** (also in the **More** menu). The wizard asks for the disc image,
+checks identity and disk space, asks for decryption keys only as far as they are
+missing, and starts the import. Import and build then continue on the game's page;
+closing the window does not stop them.
 Adoption copies the disc, executable, firmware and HDD; it does not register
 diagnostic virtual-pad builds or modify the source directory.
 
@@ -88,8 +92,10 @@ the SELF header; Ratchet uses type **4**, revision **1**.
 Obtain them from your own console or published sources such as RPCS3's
 `rpcs3/Crypto/key_vault.{h,cpp}`. AnyPS3 includes no key bytes.
 
-The wizard's **Firmware and keys** page explains both files. Choose a JSON file,
-or open **JSON format / paste hex values…** to enter the fields directly.
+The wizard's **Decryption keys** page shows both as **Game key** (APP) and
+**Firmware key** (PUP) with their state; **Next** stays disabled while a needed key
+is missing. Choose a JSON file, use **Enter by hand…** for the fields, or
+**Download from RPCS3…**. A separate firmware file is under **More options and explanation**.
 Pasted values are sent to the manager over stdin, never command arguments;
 the manager writes JSON into the library's `private-keys/` directory (0700),
 with files restricted to the current user (0600). User-selected JSON files
@@ -118,7 +124,7 @@ metadata, checks padding, revision/type and section/key-table structure. These a
 key setup checks, not ECDSA signature verification or full game import verification.
 The selected ISO supplies its EBOOT and disc PUP; an external PUP overrides the disc PUP.
 Without a target, only the JSON format and hex lengths are checked, and the result
-explicitly says **Format only**. File selections are validated on **Finish**;
+explicitly says **Format only**. File selections are validated on **Start import**;
 paste and download validate immediately and show the result on the key page.
 Wrong keys give an actionable `invalid-key` error; no entry is saved for a failed check.
 
@@ -185,10 +191,11 @@ cannot make a still-running game available for restore, prune or another launch.
 
 ## Recovering imports and cleaning job history
 
-An unfinished title shows **Resume import** and **Remove incomplete title**.
+An unfinished title shows why it stopped, **Continue import** and **Remove…**.
+When a key or firmware is missing, **Set up what is missing…** opens the wizard with the same disc.
 Resume repeats its recorded source/options and reuses verified extraction. For
 older records, the manager recovers the source from import-job history when
-possible; otherwise **Choose ISO to resume…** opens the wizard. Adoption is also
+possible; otherwise the button asks for the ISO and opens the wizard. Adoption is also
 resumed from its recorded source, including interrupted publication journals.
 
 A new import or adoption may replace an incomplete entry only when it has **no
@@ -205,16 +212,18 @@ anyps3-manager jobs remove JOB_ID [OTHER_JOB_ID ...]
 anyps3-manager jobs clear
 ```
 
-Select several completed, failed or cancelled jobs and choose **Remove selected**,
+**Activity** (bottom right, or Ctrl+J) lists background jobs with their progress log.
+Select several completed, failed or cancelled jobs and choose **Remove from list**,
 or use **Clear finished**. Removal affects only job history and logs. An explicit
 selection containing any active job is rejected without removing the others.
-Active jobs offer **Cancel**, including a surviving recorded tool after supervisor
+Active jobs offer **Cancel task…** (with a confirmation), including a surviving recorded tool after supervisor
 failure. Inherited lifecycle locks protect both startup and tool/game execution;
 an unidentified surviving child keeps its job history and produces an actionable
 `orphan-active` error rather than pretending cancellation succeeded.
 
-After import/adoption, **Build** is the next step. Disabled Play explains that a
-native build is required; active operations show progress in Jobs. Title controls
+After import/adoption, **Build** is the next step and the only highlighted button.
+The game page shows the state of the game, the reason for a recommended rebuild,
+and the progress of a running import or build. Title controls
 refresh after success, errors, cancellation and foreground-game exit. Switching
 titles clears selected rows immediately so delayed replies cannot act on another
 title. Changing the active build reloads setting availability.
@@ -229,6 +238,24 @@ failure (the destination is visible during that fallback copy).
 
 The [GUIFIX report and screenshots](../archive/manager/evidence/guifix/README.md) record the defects,
 regressions, original-game acceptance and remaining visual-platform limits.
+
+### Main window
+
+| Place | Contents |
+|---|---|
+| Toolbar | **Import game…** (Ctrl+O), **Controllers**, **Settings** (Ctrl+,), **More** |
+| Game list | every game with its state in words |
+| Game page | what to do now, **Play** (Ctrl+P) / **Stop game…**, **Rebuild…**, progress and the last failure |
+| **Saved games** | back up, restore, export, import |
+| **Settings** | overrides for this game |
+| **Play history** | sessions with average FPS and how they ended; **Session details…** has the log and STOP text |
+| **Builds** | **Use this build** (activate or roll back), **Protect** (pin), **Open logs**, **Delete old builds…** (prune) |
+| **Game** menu | technical details, **Remove from library…** (saves and backups are kept) |
+| **Activity** | background jobs, their logs, cancel and clean up |
+
+Errors appear in one banner that names the problem, says what to do and offers the
+matching action. **Details** shows the manager's unchanged code and message. F5 reloads.
+Stopping, cancelling, restoring, deleting builds and removing a game ask first.
 
 ## Builds and saves
 
@@ -256,14 +283,35 @@ even then a final backup is kept unless `--no-backup` is supplied.
 
 `settings schema --json` describes all fields. Settings layer defaults, global
 values, per-title overrides, and one-off `run --set KEY=VALUE` values. The GUI
-renders this schema and disables switches absent from the active source snapshot.
-Advanced/diagnostic groups are hidden by default.
+renders this schema on one page with a search box. It saves every change
+immediately; the change applies to the next launch or build. **Use global setting**
+(per game) or **Reset to default** (global) removes an override. A switch absent from
+the active build is disabled with the reason next to it. **Show advanced settings**
+adds expert, diagnostic and experimental switches. Labels, help and section headings come from
+`anyps3_manager/settings_text.py`; keys and stored files are unchanged.
 
-### Internal rendering resolution
+`video.window_mode`, `video.width` and `video.height` have no effect: no runtime
+source reads `ANYPS3_WINDOW_*`. They are hidden, and shown disabled as **Not implemented** under advanced settings.
 
-In **Settings → Video → Internal rendering resolution**, select Native (1×),
-2×, 3× or 4×. The value multiplies both dimensions: Ratchet's1280×720 becomes
-2560×1440 at2×. The setting is saved globally or per title and takes effect on
+### Processor use
+
+`run.cpus` is empty by default, shown as **Automatic (recommended)**. The game may
+then use every CPU, and a runtime with `host_slice.py` separates its time-critical
+threads from its computing threads when the processor has several L3 cache groups and
+both sides have at least 4 CPUs. The line below the setting says what was detected on
+this PC and what follows from it. It is computed by `anyps3_manager/cpu_layout.py`
+for display only: the manager places no thread and stores no detected value.
+A manual list such as `0-5,12-17` can be entered with advanced settings shown; a list
+within one cache group switches the split off.
+
+### Resolution
+
+In **Settings → Picture → Resolution**, select Native (720p), 1440p, 4K (2160p) or
+2880p. They are stored as `video.render_scale` 1, 2, 3 and 4, which multiplies both
+dimensions of the game's picture: Ratchet's 1280×720 becomes 2560×1440 at 2. The
+names are for games that draw at 720p. There is no 1080p: it would be 1.5, and
+`ANYPS3_RENDER_SCALE` accepts whole numbers from 1 to 4 only. A new choice is added
+in one place, `RESOLUTIONS` in `anyps3_manager/settings_text.py`. The setting is saved globally or per title and takes effect on
 the next launch. CLI: `run TITLE --set video.render_scale=2`.
 
 A build containing render-scale support is required; older builds disable this
@@ -275,7 +323,7 @@ and ~40 FPS walking (build 1031); stable 60 FPS at 2× is not yet established.
 
 ### Game audio
 
-**Game audio is on by default for Play.** In **Settings → Audio**, use **Enable
+**Game audio is on by default for Play.** In **Settings → Sound**, use **Enable
 game audio** (`audio.enabled`) globally or for a title. A title can inherit the
 global value; a one-off CLI override uses `run TITLE --set audio.enabled=false`.
 Enabled Play launches select `ANYPS3_AUDIO_SINK=sdl` and
@@ -290,7 +338,7 @@ Thus a saved lock or null sink preserves silence; a file with no audio keys uses
 the new default. Explicit `audio.enabled` wins within its layer. Migration occurs
 on read without rewriting files; the next edit/reset of `audio.enabled` removes
 that scope's legacy audio keys. Unrelated edits retain them. The GUI reports
-migrated overrides so **Inherit**/**Reset** also works on legacy files. The retired
+migrated overrides so **Use global setting**/**Reset to default** also works on legacy files. The retired
 keys and `--i-understand` are no longer settings commands; doctor reports
 `audio_enabled` instead of `audio_locked`.
 
@@ -314,7 +362,7 @@ Verified boot means observed flips, **not** a verified original menu or gameplay
 
 ### Skip intro
 
-**Settings → Input → Skip intro** (`input.skip_intro`, default off) appears only
+**Settings → Controller → Skip intro** (`input.skip_intro`, default off) appears only
 for titles with an intro-skip recipe in `anyps3_manager/intro_skip.py`; currently
 Ratchet & Clank: A Crack in Time (BCES00511). When on, the run supervisor presses
 START through the game's own controller input path during the startup notices,
@@ -339,7 +387,7 @@ Runtime window/fullscreen settings and custom pad configuration remain unavailab
 PADMOTION implements game-side SDL rumble and SIXAXIS motion, plus the existing
 PS bit through SDL GUIDE. `input.rumble` defaults on and can be disabled globally
 or per title; it is available only for builds containing `ANYPS3_PAD_RUMBLE`.
-The controller screen shows rumble and combined accelerometer/gyro capability.
+The controller screen shows vibration and motion-sensor support, and a live test of buttons and sticks.
 Basic DualSense input and motion require SDL >= 2.0.14; confirmed rumble capability
 requires SDL >= 2.0.18. Manager diagnostics require SDL >= 2.0.18 and report
 missing required symbols before initializing the controller subsystem. Diagnostics
@@ -348,7 +396,11 @@ initialise no audio. Default SDL mapping remains in use. See
 and [PADMOTION verification](../archive/manager/evidence/padmotion/README.md). Existing game builds
 need rebuilding by their owner before they include this runtime change.
 
-Physical Xbox and DualSense gameplay acceptance, the original-game
+Physical controller: a physical controller has been used in the game and worked, **confirmed by the
+user on 2026-12-23**; the model and connection type were not stated.
+Recorded acceptance per controller model and connection (Xbox-class, DualSense over
+USB and Bluetooth), and motion, rumble and the PS button in the game, remain unverified.
+The original-game
 build → play → rebuild → reload-save acceptance, unlimited runtime budgets and
 graceful runtime shutdown remain separate work. No synthetic test claims those.
 

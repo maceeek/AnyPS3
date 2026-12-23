@@ -113,6 +113,7 @@ class Client(QObject):
         if self.library:
             args += ["--library", self.library]
         call = Call(self.command, args, self, input_data)
+        call.saves = args[:2] in (["settings", "set"], ["settings", "reset"])
         self.calls.add(call)
         if result:
             call.result.connect(result)
@@ -137,6 +138,9 @@ class Client(QObject):
         for call in calls:
             call.closing = True
         for call in calls:
+            if call.saves:
+                # A setting changed right before closing must still be written.
+                call.process.waitForFinished(2000)
             call.process.kill()
         for call in calls:
             if call.process.state() != QProcess.ProcessState.NotRunning:
