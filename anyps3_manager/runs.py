@@ -11,7 +11,7 @@ import time
 from .intro_skip import IntroSkip, recipe
 from .processes import alive, identity, scope_command, scope_info, stop_tree
 from .saves import backup
-from .settings import effective, run_environment
+from .settings import effective, require_supported, run_environment
 from .storage import ManagerError, atomic_json, identifier, now, read_json, safe_id, sha256
 
 
@@ -133,6 +133,7 @@ def run(lib, title, build=None, overrides=None, unscoped=False, job=None):
             if sha256(build_path/"native"/filename) != verified[key]:
                 raise ManagerError("build-changed", f"Verified artifact changed: {filename}")
         settings = effective(lib, title, overrides)
+        require_supported(settings, build_record["available_env"])
         run_id = identifier()
         run_dir = root/"runs"/run_id
         unit = "anyps3-"+title.lower()+"-"+run_id.lower()

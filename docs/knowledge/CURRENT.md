@@ -19,6 +19,7 @@ with the virtual pad and the first level `great_clock_a`, all through static PPU
 (PC: Ryzen 9 9900X, RTX 4070 SUPER, Linux).
 - **1440p (scale 2) walking:** about 60 FPS, see the table below (1037: 43.1 / 43.2). The image is the game's 960×704 scene rendered at
   1920×1408 and resampled 4:3 horizontally. Full 2560-column detail would need a horizontal scale of 8/3, **a user decision, open**.
+- **1080p (scale 1.5) walking:** 59.44 / 59.52 FPS, 99.5–99.6 % one-vblank (build 1070, [record](experiments/2026-12-23-render-scale-1080p.md)).
 - **720p (scale 1):** standing still holds the 60 Hz cap (1067: 59.94). Walking was last measured with 1037 (52.3 / 53.2 FPS), **not since HIRES10**.
 
 ## Last PC measurement — HIRES10, 2026-12-23 (merged to `main`)
@@ -59,6 +60,7 @@ Each switch is read once per process; any value other than `0`/`1` stops the run
 | `ANYPS3_RSX_GEOMETRY_REUSE` | **0** (since HIRES9-PC) | 1 = vertex/index reuse entries (thrashes in the game: 1036 walked at 11 FPS) | H5 |
 | `ANYPS3_RSX_RTT_PREFILTER`, `ANYPS3_RSX_TEXTURE_IMAGE_MEMO` | 1 | 0 = old texture/RTT lookup | H5 |
 | `ANYPS3_RSX_BARRIER_DEDUPE`, `ANYPS3_RSX_PAIR_BARRIERS`, `ANYPS3_RSX_PASS_BARRIER` | 1 | 0 = old barriers | H6 |
+| `ANYPS3_RENDER_SCALE` | 1 | 1, 1.5, 2, 3 or 4; anything else stops at start-up. Builds before 2026-12-23 (≤ 1069) take whole numbers only | 1080p |
 | `ANYPS3_RENDER_SCALE_MSAA` / `ANYPS3_RENDER_SCALE_MSAA_LOAD` | 0 / 0 (runtime); **manager: 1 / 1** through `video.fast_render_scale` | 1 = visual 2× MSAA working images / their plane→sample load path | HIRES2 / H6 / HIRES10 |
 | `ANYPS3_RENDER_SCALE_LAZY_NATIVE`, `ANYPS3_RSX_FLIGHTS` | 0, 2 (runtime); **manager: 1, 8** | native image only when it is read; frames in flight | HIRES10 |
 | `ANYPS3_CACHE_SPLIT` | 1 | 0 = threads are not placed by L3 domain | HIRES10 |
@@ -78,12 +80,12 @@ The HIRES9 PPU memory and block-head cuts and the HIRES8 jump tables have no swi
 
 ## First next actions (after HIRES10)
 
-1. **Full test suite** on the merged state (`work/hires10/suite.sh OUT`, where OUT is an **absolute** path); it was skipped because the user needed the PC. Targeted tests are in the record.
+1. ~~Full test suite~~ done on 2026-12-23 with the 1080p branch: 237 modules, 1195 tests; failures see item 5.
 2. **720p walk** with the current build; the last figure is from 1037.
 3. **Respawn hitch**, if it matters: guest loads checked by the MMU (estimated gain ≤ 15 %, see the record).
 4. **Dots along floor edges** (older image issue): find the draw that produces them.
-5. **1080p (user wish, 2026-12-23: Native / 1080p / 1440p in the manager):** needs a render scale of 1.5; `ANYPS3_RENDER_SCALE` takes whole numbers
-   1–4 only. A 1080p window over a 2× image is no substitute: it costs as much as 1440p and the presenter scales with `VK_FILTER_NEAREST`.
+5. **Tests that fail on `main`** (also before the 1080p work, same failures on a clean copy): `test_ppu_block` (step limit),
+   `test_scheduler_idle_deadline` (its excerpt does not compile), `test_services` (TLS/mutex contracts).
 6. **Hybrid processors** (fast and slow cores behind one L3) are not told apart; needs such a machine.
 
 ## Refuted — do not repeat (with the round that showed it)
@@ -240,7 +242,7 @@ bash local/ratchet/tools/measure_menu.sh N 0-5,12-17 ANYPS3_RSX_WORKER=1 ANYPS3_
 
 ## Local data (PC)
 
-- **Runnable builds:** 706, 960, 1031, 1034, 1035 (MSAA), 1037, 1067, 1068. They are cited as baselines and must survive any cleanup.
+- **Runnable builds:** 706, 960, 1031, 1034, 1035 (MSAA), 1037, 1067, 1068, 1070 (1080p). They are cited as baselines and must survive any cleanup.
 - **Cleanup of 2026-12-23** (user request; `local/ratchet/work/cleanup-2026-12-23/`: `cleanup.sh`, `archived.txt`, `deleted.txt`): builds and runs 1038–1066
   and 1069 were deleted with their HDD copies and frame rings, also the per-run cache scratch and object-cache entries older than 1068.
   - Kept from them: json, logs and text files in `archive/hires10-runs-2026-12-23.tar.zst` (1971 files). Frame rings and images are gone.

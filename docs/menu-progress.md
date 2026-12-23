@@ -23,5 +23,6 @@ progress log up to 2026-11-01 (every build, stop and wave) is archived as
 | 2026-11-09 | 1036–1037 | HIRES9-PC: the cloud tip as merged walks at 11 FPS (H5 geometry reuse thrashes); with reuse off by default **1037 walks at 43.1 / 43.2 FPS at 1440p** (1034: 39.8 / 40.2) and **52.3 / 53.2 at 720p** (960: 44.4 / 44.7). Pool and test fixes; recorder on for GUI Play. |
 | 2026-12-23 | 1038–1068 | HIRES10: 1440p walk 43 → about 60 FPS. 1068: 59.43 / 59.54 on the original route (99.5 % one-vblank, misses the 59.7 mean because of respawns), 59.73 / 59.72 on a lighter platform route. Merged to main (PR #17). |
 | 2026-12-23 | 1069 | Compiler trial: Clang 23.1.7 runs the game, no gain visible in one walk each; GCC stays. Manager UI rework and the package-installing installer merged (PR #18, #19). Old builds and superseded documents cleaned up. |
+| 2026-12-23 | 1070 | Render scale 1.5 (1080p) in the runtime, manager and GUI: walks at 59.44 / 59.52 FPS; 1440p with the same build 59.55 / 59.52. |
 
 A physical gamepad works according to the user (2026-12-23). Not reached yet: a mean of 59.7 FPS at 1440p on the original route (respawn hitches).

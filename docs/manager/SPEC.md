@@ -389,7 +389,7 @@ Initial groups and keys (defaults in brackets are this PC's current practice, fo
 | **Saves** | backup before run [on]; keep N [10]; include game data [off] |
 | **Diagnostics** (hidden by default) | Vulkan validation, frame capture stride (`ANYPS3_FRAME_DIR`, `ANYPS3_FRAME_STRIDE`), `ANYPS3_PAD_TRACE`, SPU/RSX trace switches |
 
-**Resolution (user request 2026-12-23).** Offered as Native (720p), 1440p, 4K (2160p) and 2880p, stored as `video.render_scale` 1–4. 1080p needs a factor of 1.5, which the runtime does not accept, so it is not offered. The choices are one list, `RESOLUTIONS`.
+**Resolution (user request 2026-12-23).** Offered as Native (720p), 1080p, 1440p, 4K (2160p) and 2880p, stored as `video.render_scale` 1, 1.5, 2, 3 and 4 (type `number`; whole values stay integers, `2.0` is refused). The choices are one list, `RESOLUTIONS`. A build that can draw at 1.5 publishes `ANYPS3_RENDER_SCALE=1.5` in `available_env`; for any other build the schema lists 1.5 in `unavailable_choices`, the GUI disables it and `run` stops with `rebuild-required` before it creates anything.
 
 **CPU placement (user request 2026-12-23)** is decided by the runtime for the hardware it runs on. Empty `run.cpus` means automatic. The manager only describes the detected L3 groups (`cpu_layout.py`, same rules as the runtime's `host_slice.py`); it neither places threads nor stores a detected value.
 

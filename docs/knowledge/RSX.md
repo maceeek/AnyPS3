@@ -41,7 +41,7 @@ The public CELL PDFs describe the CPU/MFC, not the RSX shader ISA. For RSX use t
 - **Draw backends** (`ANYPS3_RSX_BACKEND`, `anyps3/rsx_draw.py`): `gpu` (default, the Vulkan graphics pipeline); `cpu` and
   `compute` are diagnostic reference rasterizers. A draw the GPU path rejects stops the run unless
   `ANYPS3_RSX_GPU_FALLBACK=1`.
-- **Render scale** `ANYPS3_RENDER_SCALE` (integer 1–4, default 1; the goal uses 2): visual companion surfaces with two sample planes per pixel at scale 2.
+- **Render scale** `ANYPS3_RENDER_SCALE` (1, 1.5, 2, 3 or 4, default 1; the goal uses 2): visual companion surfaces with two sample planes per pixel at scale 2.
   Optional visual 2× MSAA working images (`ANYPS3_RENDER_SCALE_MSAA`, default 0).
 - **Recording:**
   - MSAA plane runs keep plane 0 of consecutive draws in one pass (`ANYPS3_RSX_PLANE_RUNS`, default 1).

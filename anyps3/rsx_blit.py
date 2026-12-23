@@ -921,11 +921,10 @@ static bool scaled_depth_gpu(PpuState& s,const Image& src,const Image& dst,unsig
                 for(const auto& span:affected)session.flush(true,reinterpret_cast<const void*>(span.begin),span.end-span.begin,"surface_alias");
                 session.surfaces.erase(std::remove_if(session.surfaces.begin(),session.surfaces.end(),stale),session.surfaces.end());session.refresh_surface_watches();continue;}
         }
-        auto& vk=session.vk;const auto scale=vk.graphics_render_scale;
-        const auto factor=scale>1?1+scale*scale:1;
+        auto& vk=session.vk;const auto& scale=vk.graphics_render_scale;const auto factor=scale.factor();
         const auto required=vk.graphics_scaled_depth_budget(src.width,src.height,dst.width,dst.height);
-        if(required>session.batch->capacity || (std::uint64_t(dst.width)*scale-1)*dx>UINT32_MAX ||
-           (std::uint64_t(dst.height)*scale-1)*dy>UINT32_MAX)return decline("size");
+        if(required>session.batch->capacity || (scale.extent(dst.width)-1)*dx>UINT32_MAX ||
+           (scale.extent(dst.height)-1)*dy>UINT32_MAX)return decline("size");
         if(session.batch->used+required>session.batch->capacity){
             if(recycled)return decline("capacity");
             recycled=true;

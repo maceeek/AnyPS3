@@ -42,8 +42,8 @@ Other ways to install: [docs/installation.md](docs/installation.md).
    more, and it continues if you close the app.
 4. Choose **Play**.
 
-The game runs at 720p by default. For 1440p, change **Settings → Picture →
-Resolution**. If something does not work, this lists what is missing:
+The game runs at 720p by default. For 1080p or 1440p, change **Settings →
+Picture → Resolution**. If something does not work, this lists what is missing:
 
 ```bash
 ~/.local/bin/anyps3-manager doctor

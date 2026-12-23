@@ -194,6 +194,7 @@ class ManagerTests(unittest.TestCase):
             env = settings.run_environment(self.lib, "BCES00511", values, reads, self.root)
             return {k: v for k, v in env.items() if k in fast}
         self.assertEqual(launch(2), fast)
+        self.assertEqual(launch(1.5), fast)
         self.assertEqual(launch(1), {})
         self.assertEqual(launch(2, enabled=False), {})
         self.assertEqual(launch(2, reads=["ANYPS3_RENDER_SCALE", "ANYPS3_RSX_FLIGHTS"]), {"ANYPS3_RSX_FLIGHTS": "8"})

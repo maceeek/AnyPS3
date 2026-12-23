@@ -4,13 +4,14 @@ import json
 import os
 import re
 
+from .capabilities import scale_entry
 from .cpu_layout import describe
 from .settings_text import RESOLUTIONS, present
 from .storage import ManagerError, atomic_json, read_json
 
 
-def field(default, description, group, *, scope="launch", env=None, advanced=False, **extra):
-    kind = "boolean" if type(default) is bool else "integer" if type(default) is int else "string"
+def field(default, description, group, *, scope="launch", env=None, advanced=False, kind=None, **extra):
+    kind = kind or ("boolean" if type(default) is bool else "integer" if type(default) is int else "string")
     return dict(type=kind, default=default, description=description, group=group,
                 scope=scope, env=env, advanced=advanced, diagnostic=False,
                 experimental=False, **extra)
@@ -53,7 +54,7 @@ FIELDS = {
     "video.width": field(1280, "Initial window width.", "Video", env="ANYPS3_WINDOW_WIDTH", minimum=320, maximum=7680),
     "video.height": field(720, "Initial window height.", "Video", env="ANYPS3_WINDOW_HEIGHT", minimum=240, maximum=4320),
     "video.render_scale": field(1, "Multiplies internal width and height. Higher values improve detail and increase GPU work. Takes effect on the next launch.",
-                                "Video", env="ANYPS3_RENDER_SCALE", minimum=min(RESOLUTIONS), maximum=max(RESOLUTIONS), choices=list(RESOLUTIONS)),
+                                "Video", env="ANYPS3_RENDER_SCALE", kind="number", minimum=min(RESOLUTIONS), maximum=max(RESOLUTIONS), choices=list(RESOLUTIONS)),
     "video.fast_render_scale": field(True, "Renders only the higher resolution instead of both it and the native one. Turn off if a scaled game shows wrong images. "
                                      "No effect at the native resolution.", "Video", label="Fast rendering above native resolution", advanced=True),
     "audio.enabled": field(True, "Play game audio through SDL. Turn off for silent playback.", "Audio", label="Enable game audio"),
@@ -85,10 +86,11 @@ def validate(key, value):
     if key not in FIELDS:
         raise ManagerError("unknown-setting", f"Unknown setting: {key}", 2)
     spec = FIELDS[key]
-    expected = {"boolean": bool, "integer": int, "string": str}[spec["type"]]
-    if type(value) is not expected:
+    expected = {"boolean": (bool,), "integer": (int,), "number": (int, float), "string": (str,)}[spec["type"]]
+    if type(value) not in expected:
         raise ManagerError("invalid-setting", f"{key} must be {spec['type']}.", 2)
-    if "choices" in spec and value not in spec["choices"]:
+    # Compared with the type: 2.0 would reach the runtime as "2.0", which it does not accept.
+    if "choices" in spec and not any(type(choice) is type(value) and choice == value for choice in spec["choices"]):
         raise ManagerError("invalid-setting", f"{key}: choose from {spec['choices']}.", 2)
     if type(value) is int and not spec.get("minimum", value) <= value <= spec.get("maximum", value):
         raise ManagerError("invalid-setting", f"{key} is outside its allowed range.", 2)
@@ -194,6 +196,21 @@ def set_value(lib, key, value, title=None, reset=False):
     return dict(key=key, value=effective(lib, title)[key])
 
 
+def unavailable_scales(available):
+    """Offered render scales which a build with these capabilities would refuse at start-up."""
+    if available is None or "ANYPS3_RENDER_SCALE" not in available:
+        return []
+    return [scale for scale in RESOLUTIONS if type(scale) is float and scale_entry(scale) not in available]
+
+
+def require_supported(values, available):
+    """Refuse a launch the build cannot do, before anything of the run is created."""
+    scale = values["video.render_scale"]
+    if scale in unavailable_scales(available):
+        raise ManagerError("rebuild-required", f"This build of the game cannot draw at {RESOLUTIONS[scale]}. "
+                           "Rebuild the game, or choose another resolution in Settings → Picture.", 2)
+
+
 def schema(available=None, supported=None, title=None, cpus=""):
     """available: runtime variables of the active build; supported: those of the
     installed source, i.e. what a rebuild would provide; cpus: the effective run.cpus."""
@@ -207,6 +224,7 @@ def schema(available=None, supported=None, title=None, cpus=""):
     for spec in result.values():
         if spec.get("requires_recipe") and title and not recipe(title):
             spec.update(available=False, applies=False)
+    result["video.render_scale"]["unavailable_choices"] = unavailable_scales(available)
     result["run.cpus"]["status"] = describe(cpus, available, supported)
     return present(result)
 

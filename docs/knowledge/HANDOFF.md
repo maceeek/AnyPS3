@@ -8,11 +8,13 @@
 - **Branches:** HIRES10, the manager UI rework and the installer that adds missing system packages are all in `main` (PR #17, #18, #19).
   `main` is protected: push only on request, to a `claude/*` branch.
 - **Compiler:** stays GCC (user decision after one trial with Clang, see the record).
-- **Runnable builds in `local/ratchet`:** 706, 960, 1031, 1034, 1035, 1037, 1067, 1068. Everything else from HIRES10 was deleted on request;
+- **Runnable builds in `local/ratchet`:** 706, 960, 1031, 1034, 1035, 1037, 1067, 1068, 1070. Everything else from HIRES10 was deleted on request;
   [CURRENT](CURRENT.md#local-data-pc) says what is left and where the results are.
 - **Live processes:** none.
-- **Not done:** the full test suite on the merged state (only targeted tests, listed in the record), a 720p walk, the 1080p option.
-- **First next action:** run the full suite, then follow the plan in CURRENT.
+- **1080p:** render scale 1.5 is done and verified in the game with build 1070 ([record](experiments/2026-12-23-render-scale-1080p.md)).
+- **Full suite:** run on 2026-12-23; three modules fail on `main` as well, see item 5 of the plan in CURRENT.
+- **Not done:** a 720p walk.
+- **First next action:** follow the plan in CURRENT.
 
 Earlier handoffs: [archive](../archive/knowledge/history/HANDOFF-2026-11-01-to-12-23.md).
 

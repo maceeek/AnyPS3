@@ -71,6 +71,10 @@ class Row(QWidget):
             editor = QComboBox()
             for choice in spec["choices"]:
                 editor.addItem(spec.get("choice_labels", {}).get(str(choice), str(choice)), choice)
+                if choice in spec.get("unavailable_choices", ()):
+                    index = editor.count()-1
+                    editor.setItemText(index, editor.itemText(index)+" – rebuild the game")
+                    editor.model().item(index).setEnabled(False)
             editor.activated.connect(self.commit)
         elif spec["type"] == "integer" and spec.get("maximum", 2**63) < 2**31:
             editor = QSpinBox()

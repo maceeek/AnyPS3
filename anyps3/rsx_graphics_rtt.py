@@ -75,7 +75,7 @@ MEMBERS = r'''
     }
     void rtt_space(std::uint64_t bytes){
         const auto retained=batch->pins.bytes;
-        const auto image_budget=256*1024*1024ull*(vk.graphics_render_scale==1?1:1+vk.graphics_render_scale*vk.graphics_render_scale);
+        const auto image_budget=256*1024*1024ull*vk.graphics_render_scale.factor();
         if(batch->used+64*1024>batch->capacity || batch->visibility_count+1>=1000 || batch->pipeline_pins.size()>=64 || retained+bytes>image_budget)
             submit_async("rtt_capacity");
     }
@@ -169,7 +169,7 @@ MEMBERS = r'''
             if(!surface.depth && !(texture.features&1 && texture.signed_mask) && surface.samples==1 && origin==0 && level.width==surface.width && level.height==surface.height && surface.format==expected && surface.image->format==color_format(expected) && texture.swizzled==bool(target.swizzle_width) && level.pitch==target.pitch){
                 reason("direct");return surface.image;
             }
-            rtt_space(std::uint64_t(level.width)*level.height*16+surface.image->memory_bytes+(typeless_depth?std::uint64_t(surface.width)*surface.height*surface.samples*5*(1+vk.graphics_render_scale*vk.graphics_render_scale):typeless_float?surface.image->memory_bytes:0));
+            rtt_space(std::uint64_t(level.width)*level.height*16+surface.image->memory_bytes+(typeless_depth?std::uint64_t(surface.width)*surface.height*surface.samples*5*(1+vk.graphics_render_scale.area()):typeless_float?surface.image->memory_bytes:0));
             // Trace mode labels reconstructions with the conversion kind (interned, bounded).
             const char* rtt_label="rtt";
             if(NativeVulkan::graphics_visual_trace()){static std::set<std::string> labels;
@@ -204,14 +204,14 @@ MEMBERS = r'''
             // `covered` keeps every row inside one target row and origin is texel aligned). Its 8-bit channels are k/255,
             // so an R8G8B8A8_UNORM visual output holds them exactly (the decoder's output was R32G32B32A32_SFLOAT).
             // ANYPS3_RENDER_SCALE_RTT_FAST=0 keeps the generic decoder for the visual half too.
-            const bool fast_visual=visual_typed && rtt_visual_fast() && vk.graphics_render_scale>1 && texture.format==0x85 && !texture.swizzled && !target.swizzle_width &&
+            const bool fast_visual=visual_typed && rtt_visual_fast() && vk.graphics_render_scale.on() && texture.format==0x85 && !texture.swizzled && !target.swizzle_width &&
                 level.pitch==target.pitch && target.bpp==4 && !((texture.features&1) && (texture.signed_mask&15)) && origin>=0 && unsigned(origin)%4==0 &&
                 ((!surface.depth && surface.format==8 && sampling_image->format==VK_FORMAT_R8G8B8A8_UNORM && sampling_image->visual) || (typeless_depth && visual_depth));
             const VkFormat visual_format=fast_visual?VK_FORMAT_R8G8B8A8_UNORM:VK_FORMAT_R32G32B32A32_SFLOAT;
             auto image=view.image;
             if(image && image->visual && image->visual->format!=visual_format)image.reset();
             if(!image)image=vk.graphics_image(*batch,VK_FORMAT_R32G32B32A32_SFLOAT,level.width,level.height,1,false,true,visual_format);
-            if(NativeVulkan::graphics_visual_trace() && vk.graphics_render_scale>1){
+            if(NativeVulkan::graphics_visual_trace() && vk.graphics_render_scale.on()){
                 static std::vector<std::array<unsigned,12>> seen;
                 const std::array<unsigned,12> key{texture.format,level.width,level.height,level.pitch,surface.format,surface.width,surface.height,surface.samples,target.pitch,unsigned(bool(target.tile)),unsigned(visual_typed),unsigned(typeless_float)|unsigned(typeless_depth)<<1|unsigned(block)<<2|unsigned(texture.swizzled)<<3};
                 if(seen.size()<256 && std::find(seen.begin(),seen.end(),key)==seen.end()){seen.push_back(key);
@@ -228,7 +228,8 @@ MEMBERS = r'''
             // G=(g+fract)*S, then pixel G/n and sample G%n (identity when n=1).
             // Mapping native sample cells to SxS same-plane blocks instead would
             // interleave planes out of spatial order (zig-zag after a resolve).
-            if(visual_typed)fs+="layout(push_constant) uniform Visual{layout(offset=56) vec2 raster_scale_;};\nivec3 visual_xyl(uvec2 g){vec2 ratio=vec2(textureSize(src_,0).xy)/vec2("+std::to_string(surface.width)+","+std::to_string(surface.height)+");uvec2 n=uvec2(w[3],w[4]),G=uvec2((vec2(g)+fract(gl_FragCoord.xy/raster_scale_))*ratio);uvec2 c=G/n,l=G%n;return ivec3(c,int(l.y*n.x+l.x)); }\n";
+            // G is a pixel centre (n+.5) except at S=3/2 with an odd view origin, where it is a whole number: 1/256 keeps it off the edge.
+            if(visual_typed)fs+="layout(push_constant) uniform Visual{layout(offset=56) vec2 raster_scale_;};\nivec3 visual_xyl(uvec2 g){vec2 ratio=vec2(textureSize(src_,0).xy)/vec2("+std::to_string(surface.width)+","+std::to_string(surface.height)+");uvec2 n=uvec2(w[3],w[4]),G=uvec2((vec2(g)+fract(gl_FragCoord.xy/raster_scale_))*ratio+0.00390625);uvec2 c=G/n,l=G%n;return ivec3(c,int(l.y*n.x+l.x)); }\n";
             fs+="uint raw_format(uint unit){return "+rsxvk::u(texture.format)+";}\n";
             fs+="uint raw_byte(uint unit,uint at){uint a=at+w[0],y=a/w[1],x=(a%w[1])/w[2],byte_=a%w[2];";
             if(target.swizzle_width){fs+="uint block=min(w[2],4u),words=w[2]/block,index_=a/block;uint xx=0u,yy=0u,bit_=0u;for(uint i=0u;(w[5]>>i)>1u || (w[6]>>i)>1u;++i){if((w[5]>>i)>1u)xx|=((index_>>bit_++)&1u)<<i;if((w[6]>>i)>1u)yy|=((index_>>bit_++)&1u)<<i;}x=xx/words;y=yy;byte_=(xx%words)*block+a%block;";}
@@ -274,15 +275,15 @@ MEMBERS = r'''
                 // Same visual_xyl mapping as the generic visual decoder (surface extent from w[9..10]); the colour case is
                 // the decoder's round(clamp(c)*255)/255, the depth case its d24<<8|stencil word split into A8R8G8B8 bytes.
                 static const std::string head="#version 450\nlayout(std430,binding=0) readonly buffer Data{uint w[];};\nlayout(location=0) out vec4 color_;\nlayout(push_constant) uniform Visual{layout(offset=56) vec2 raster_scale_;};\n";
-                static const std::string xyl="ivec3 visual_xyl(uvec2 g){vec2 ratio=vec2(textureSize(src_,0).xy)/vec2(w[9],w[10]);uvec2 n=uvec2(w[3],w[4]),G=uvec2((vec2(g)+fract(gl_FragCoord.xy/raster_scale_))*ratio);uvec2 c=G/n,l=G%n;return ivec3(c,int(l.y*n.x+l.x));}\n"
+                static const std::string xyl="ivec3 visual_xyl(uvec2 g){vec2 ratio=vec2(textureSize(src_,0).xy)/vec2(w[9],w[10]);uvec2 n=uvec2(w[3],w[4]),G=uvec2((vec2(g)+fract(gl_FragCoord.xy/raster_scale_))*ratio+0.00390625);uvec2 c=G/n,l=G%n;return ivec3(c,int(l.y*n.x+l.x));}\n"
                     "ivec3 at_(){vec2 xy=gl_FragCoord.xy/raster_scale_;return visual_xyl(uvec2(uint(int(xy.x)),uint(int(xy.y)))+uvec2(w[5],w[6]));}\n";
                 static const auto fs_color=std::make_shared<const std::string>(head+"layout(binding=17) uniform sampler2DArray src_;\n"+xyl+
                     "void main(){color_=vec4(uvec4(round(clamp(texelFetch(src_,at_(),0),0,1)*255.0)))/255.0;}\n");
                 static const auto fs_depth=std::make_shared<const std::string>(head+"layout(binding=17) uniform usampler2DArray src_;\nlayout(binding=18) uniform usampler2DArray stencil_;\n"+xyl+
                     "void main(){ivec3 p=at_();uint v=((texelFetch(src_,p,0).r&0xffffffu)<<8u)|(texelFetch(stencil_,p,0).r&255u);color_=vec4(uvec4((v>>16u)&255u,(v>>8u)&255u,v&255u,v>>24u))/255.0;}\n");
                 std::vector<unsigned> vdata(16,0);vdata[3]=nx;vdata[4]=ny;vdata[5]=(unsigned(origin)%target.pitch)/4;vdata[6]=unsigned(origin)/target.pitch;vdata[9]=surface.width;vdata[10]=surface.height;
-                const auto scale=vk.graphics_render_scale;
-                NativeVulkan::GraphicsState v{};v.visual_pass=true;v.width=level.width;v.height=level.height;v.raster_width=level.width*scale;v.raster_height=level.height*scale;
+                const auto& scale=vk.graphics_render_scale;
+                NativeVulkan::GraphicsState v{};v.visual_pass=true;v.width=level.width;v.height=level.height;v.raster_width=scale.extent(level.width);v.raster_height=scale.extent(level.height);
                 v.colors=1;v.samples=1;v.color=VK_FORMAT_R8G8B8A8_UNORM;v.scissor={{0,0},{level.width,level.height}};v.blend[0].colorWriteMask=15;
                 std::array<std::shared_ptr<NativeVulkan::GraphicsImage>,4> visual_colors{};visual_colors[0]=image->visual;
                 std::array<std::shared_ptr<NativeVulkan::GraphicsImage>,20> visual_inputs{};visual_inputs[16]=sampling_image->visual;if(typeless_depth)visual_inputs[17]=stencil_image->visual;
@@ -295,7 +296,7 @@ MEMBERS = r'''
             view.layout=surface.readback;view.origin=origin;view.sampling=std::move(sampling_image);view.stencil=std::move(stencil_image);
             if(!replacing){
                 auto cached_bytes=[&]{std::uint64_t total=0;for(const auto& e:rtt_views)total+=e.bytes();return total;};
-                const auto budget=128*1024*1024ull*(vk.graphics_render_scale==1?1:1+vk.graphics_render_scale*vk.graphics_render_scale);
+                const auto budget=128*1024*1024ull*vk.graphics_render_scale.factor();
                 while(!rtt_views.empty() && (rtt_views.size()>=64 || cached_bytes()+view.bytes()>budget)){
                     auto old=std::min_element(rtt_views.begin(),rtt_views.end(),[](const auto& a,const auto& b){return a.last_use<b.last_use;});rtt_views.erase(old);}
                 if(view.bytes()<=budget)rtt_views.push_back(std::move(view));
