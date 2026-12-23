@@ -5,54 +5,19 @@ in [SPEC.md](SPEC.md). The runtime remains a separate package and process.
 
 ## Install and start
 
-For the desktop application, use the [GUI quickstart](../../README.md#quickstart-install-the-desktop-app):
+[Installation](../installation.md) covers the desktop app: the install script, its requirements and options,
+updating, and where files are stored. Start the app from the application menu or with:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/maceeek/AnyPS3/main/scripts/install.sh | bash
 ~/.local/bin/anyps3-gui
 ```
 
-The installer tests for each system requirement (Git, `flock`, Python 3.11+ with `venv`, a C++ compiler, linking against
-Vulkan and glslang, SDL2 and Qt's system libraries). If something is missing, it prints the command for `pacman`, `apt-get`, `dnf`
-or `zypper` and asks in the terminal before running it with sudo. `--yes` skips the question, `--no-system-packages` only prints
-the command. Unknown and image-based (ostree) distributions get the list without an installation. It never installs a GPU driver.
-
-Rerun the installation command to update from `main`, then reopen the GUI. The app is installed per user;
-no virtual-environment activation is needed. The installer checks Python, Qt and game profiles
-before switching the app to a new source snapshot. Old snapshots remain available to existing jobs.
-App updates preserve game builds and saves; choose **Rebuild…** to use a newer runtime for a title.
-
-The installed app uses `$XDG_DATA_HOME/anyps3-app` (default `~/.local/share/anyps3-app`),
-a separate library at `$XDG_DATA_HOME/anyps3-library`, and preferences under
-`${XDG_CONFIG_HOME:-~/.config}/anyps3-app`. Launchers use their recorded installation paths and clear
-development Python/Qt paths. They never import packages from the directory you launch them in.
-The installer refuses to replace an unrelated command or desktop entry with the same name.
-
-To inspect the installer before running it, download [scripts/install.sh](../../scripts/install.sh).
-From a checkout you can run `bash scripts/install.sh` directly. Advanced options:
-
-```bash
-bash scripts/install.sh --help
-bash scripts/install.sh --repo https://github.com/maceeek/AnyPS3.git --ref main --python python3
-```
-
-`--ref` selects a branch or tag. `--repo /path/to/checkout` installs a separate clone of its committed
-branch; uncommitted changes are excluded. Neither form modifies the original checkout. Use the same
-options on subsequent updates. Older releases are retained rather than automatically pruned.
-Pip's inherited environment and configuration are ignored so they cannot redirect installation into
-a development environment. `--wheelhouse /path/to/wheels` uses predownloaded dependency/build-backend
-wheels instead of PyPI. If an installation path contains `$`, choose an `XDG_DATA_HOME` without it;
-setuptools treats dollar signs as variable references during editable installation.
-
-If the GUI still cannot load its X11/Wayland plugin, install the distribution's native Qt dependencies
-(including `xcb-cursor` for X11); see [Qt's Linux requirements](https://doc.qt.io/qt-6/linux-requirements.html).
-For build/run prerequisites and available resources:
+No virtual-environment activation is needed. After an app update, choose **Rebuild…** to use the newer
+runtime for a title; game builds and saves are kept. For build/run prerequisites and available resources:
 
 ```bash
 ~/.local/bin/anyps3-manager doctor --json
 ```
-
-The doctor reports missing native dependencies; it does not install them.
 
 ## Developing from a checkout
 
@@ -323,8 +288,7 @@ A build containing render-scale support is required; older builds disable this
 setting. Scaling preserves native guest readback and adds higher-resolution
 visual rendering. It does not replace original textures. Some surface aliases
 and unsupported texture conversions still reconstruct native detail, and GPU
-cost rises with resolution. A 2× Great Clock run averaged 45.52 FPS standing (build 803)
-and ~40 FPS walking (build 1031); stable 60 FPS at 2× is not yet established.
+cost rises with resolution. Measured frame rates are in [Status](../status.md#performance-at-1440p).
 
 ### Game audio
 
