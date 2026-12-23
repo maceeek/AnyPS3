@@ -1,5 +1,6 @@
 """Independent native checks for page-local PPU blocks and resumable stops."""
 from dataclasses import replace
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -14,15 +15,18 @@ from tests.test_anyps3 import BLR
 
 @unittest.skipUnless(shutil.which('c++'), 'Requires native C++ compiler')
 class PpuBlockTests(unittest.TestCase):
-    def native(self, translated, body, *, limit=20000, trace=False):
+    def native(self, translated, body, *, limit=20000, trace=False, runs=(((), {}),)):
+        # runs: (arguments, environment) of each execution of the one binary.
+        base={k:v for k,v in os.environ.items() if k not in ('ANYPS3_PPU_SLICE','ANYPS3_PPU_QUANTUM')}
         source=translated.cpp(max_steps=limit,trace=trace).replace('int main(int argc, char** argv)', 'int original_main(int argc, char** argv)')
-        source+='\n#include <cassert>\nint main(){\n'+body+'\n}\n'
+        source+='\n#include <cassert>\nint main(int argc,char** argv){(void)argc;(void)argv;\n'+body+'\n}\n'
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);(root/'test.cpp').write_text(source)
             build=subprocess.run(['c++','-std=c++17','-O2','-Wall','-Wextra','-Werror',str(root/'test.cpp'),'-o',str(root/'test')],capture_output=True,text=True,timeout=300)
             self.assertEqual(build.returncode,0,build.stderr)
-            run=subprocess.run([str(root/'test')],capture_output=True,text=True,timeout=10)
-            self.assertEqual(run.returncode,0,run.stderr)
+            for arguments,environment in runs:
+                run=subprocess.run([str(root/'test'),*arguments],env={**base,**environment},capture_output=True,text=True,timeout=10)
+                self.assertEqual(run.returncode,0,(arguments,run.stderr))
             return run
 
     def test_middle_target_blocked_syscall_fault_preemption_and_exact_steps(self):
@@ -45,38 +49,41 @@ class PpuBlockTests(unittest.TestCase):
         self.assertIn('/* 0x10010 */ goto ppu_10010;',source)
         self.assertNotIn('/* 0x13004 */',source) # ordinary instruction has no dispatch entry
         self.assertLess(translated.report()['ppu_dispatch_entries'],len(translated.operations))
+        # Q: the scheduling quantum, given to the program as a number of its own, not read back from the runtime.
         self.native(translated,r'''
+ assert(argc==2);const std::uint64_t Q=std::stoull(argv[1]);
  {PpuState s;s.pc=0x10000;anyps3_entry(s,false);assert(s.r[3]==42 && s.steps==5 && s.returned);}
  // Two instructions complete, the faulting third is counted and reports its own PC.
  {PpuState s;s.pc=0x13000;bool failed=false;try{anyps3_entry(s,false);}catch(const std::runtime_error& e){failed=std::string(e.what()).find("unmapped")!=std::string::npos;}
  assert(failed && s.pc==0x13008 && s.steps==3 && s.r[3]==2 && !s.returned);}
- // A blocked sc must retry at sc, without replaying the earlier increment.
+ // A blocked sc must retry at sc, without replaying the earlier increment. The poster spins to the end of the quantum.
  {PpuState s;s.pc=0x11000;s.r[3]=7;s.kernel.semaphores.push_back({7,0,1});
  PpuContext other;other.thread_id=2;other.pc=0x12000;s.ppu_threads={static_cast<PpuContext&>(s),other};
- anyps3_entry(s,false);assert(s.thread_id==1 && s.r[3]==42 && s.r[6]==1 && s.steps==4099 && s.kernel.semaphores[0].value==0);}
+ anyps3_entry(s,false);assert(s.thread_id==1 && s.r[3]==42 && s.r[6]==1 && s.steps==Q+3 && s.kernel.semaphores[0].value==0);}
  // Preempt between lwarx and stwcx. An actual scheduled guest store invalidates
  // the token; a different scheduled context without a store preserves it.
- for(unsigned worker:{0x16000u,0x17000u}){PpuState s;s.pc=0x14000;s.steps=4095;
+ for(unsigned worker:{0x16000u,0x17000u}){PpuState s;s.pc=0x14000;s.steps=Q-1;
  s.memory.map(0x20000,0x1000,6,nullptr,0);s.r[4]=0x20000;s.r[5]=0x55;s.cr=0xabcdef01;s.xer=UINT64_C(1)<<31;
  s.memory.store(0x20000,4,0x12345678);PpuContext other;other.thread_id=2;other.pc=worker;other.r[4]=0x20000;other.r[5]=0x77;
  s.ppu_threads={static_cast<PpuContext&>(s),other};anyps3_entry(s,false);
- assert(s.steps==8194 && s.thread_id==1 && s.reservation_address==UINT64_MAX);
+ assert(s.steps==2*Q+2 && s.thread_id==1 && s.reservation_address==UINT64_MAX);
  assert(s.r[3]==0x12345678 && s.cr==(worker==0x16000?0x1bcdef01u:0x3bcdef01u));
  assert(s.memory.load(0x20000,4)==(worker==0x16000?0x77u:0x55u));}
  // PPUFAST: ordinary builds check the hard budget at block heads. A block
  // that would cross it is not entered; PC/steps are those of its head.
- {PpuState s;s.pc=0x15000;s.steps=19997;bool failed=false;try{anyps3_entry(s,false);}catch(const std::runtime_error& e){failed=std::string(e.what())=="execution step limit reached";}
- assert(failed && s.steps==19997 && s.pc==0x15000);}
+ {PpuState s;s.pc=0x15000;s.steps=199997;bool failed=false;try{anyps3_entry(s,false);}catch(const std::runtime_error& e){failed=std::string(e.what())=="execution step limit reached";}
+ assert(failed && s.steps==199997 && s.pc==0x15000);}
  // A bclr to a target above 32 bits stops at the bclr, counted, with LR written by mtlr.
  {PpuState s;s.pc=0x18000;bool failed=false;try{anyps3_entry(s,false);}catch(const std::runtime_error& e){failed=std::string(e.what())=="branch target outside 32-bit space";}
  assert(failed && s.pc==0x18008 && s.steps==3 && s.lr==UINT64_C(0xfffffffffffffffc) && s.r[5]==UINT64_C(0xfffffffffffffffc));}
  // Inside the last 63 steps before the budget a block that fits still runs
- // (19950+3 <= 20000-3 at both heads) and returns: 5 steps, as from 0.
- {PpuState s;s.pc=0x10000;s.steps=19950;anyps3_entry(s,false);assert(s.r[3]==42 && s.steps==19955 && s.returned);}
+ // (199950+3 <= 200000-3 at both heads) and returns: 5 steps, as from 0.
+ {PpuState s;s.pc=0x10000;s.steps=199950;anyps3_entry(s,false);assert(s.r[3]==42 && s.steps==199955 && s.returned);}
  // Trace requests need a trace build; they are never silently ignored.
  {PpuState s;s.pc=0x10000;bool failed=false;try{anyps3_entry(s,true);}catch(const std::runtime_error& e){failed=std::string(e.what()).find("trace build")!=std::string::npos;}
  assert(failed && s.steps==0);}
-''')
+''',limit=200000,runs=((('65536',),{}), # the default quantum
+                       (('4096',),{'ANYPS3_PPU_SLICE':'4096','ANYPS3_PPU_QUANTUM':'4096'})))
 
     def test_head_bound_keeps_budget_slice_and_reschedule_exact(self):
         # Rule (independent of the head bound): with budget 64 a block of c

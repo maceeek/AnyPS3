@@ -12,7 +12,7 @@
   [CURRENT](CURRENT.md#local-data-pc) says what is left and where the results are.
 - **Live processes:** none.
 - **1080p:** render scale 1.5 is done and verified in the game with build 1070 ([record](experiments/2026-12-23-render-scale-1080p.md)).
-- **Full suite:** run on 2026-12-23; three modules fail on `main` as well, see item 5 of the plan in CURRENT.
+- **Full suite:** run on 2026-12-23; three modules failed, on `main` as well; fixed the same day (item 5 of the plan in CURRENT), full suite not repeated since.
 - **Not done:** a 720p walk.
 - **First next action:** follow the plan in CURRENT.
 
