@@ -8,14 +8,18 @@ repo=https://github.com/maceeek/AnyPS3.git
 ref=main
 python=python3
 wheelhouse=
+system_packages=ask
 usage() {
     cat <<'EOF'
 Usage: bash install.sh [--repo URL_OR_PATH] [--ref BRANCH_OR_TAG] [--python PYTHON]
-                       [--wheelhouse DIRECTORY]
+                       [--wheelhouse DIRECTORY] [--yes | --no-system-packages]
 
 Installs AnyPS3 and its GUI for the current Linux user; rerun to update.
-Requires Git, Python 3.11+ with venv/ensurepip, and internet access for packages.
-No sudo, system Python changes, or modifications to development checkouts.
+Missing system packages (Git, Python with venv, GCC, SDL2, Vulkan and glslang
+development files) are installed with sudo on Arch, Debian/Ubuntu, Fedora and
+openSUSE based systems. The exact command is shown and confirmed first.
+--yes installs them without asking; --no-system-packages never does.
+Everything else runs without sudo. Development checkouts are not modified.
 App:     ${XDG_DATA_HOME:-~/.local/share}/anyps3-app
 Library: ${XDG_DATA_HOME:-~/.local/share}/anyps3-library
 Commands: ~/.local/bin/anyps3{,-gui,-manager}
@@ -32,17 +36,149 @@ while (($#)); do
                 --wheelhouse) wheelhouse=$2 ;;
             esac
             shift 2 ;;
+        --yes) system_packages=yes; shift ;;
+        --no-system-packages) system_packages=no; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "Unknown option: $1 (see --help)" ;;
     esac
 done
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || die 'Linux x86-64 is required.'
 ((EUID != 0)) || die 'Run this installer as your normal user, without sudo.'
-for command in git flock "$python"; do
-    command -v "$command" >/dev/null || die "Missing $command; install it with your distribution's package manager."
-done
 unset PYTHONPATH PYTHONHOME VIRTUAL_ENV LD_PRELOAD LD_LIBRARY_PATH
 unset QT_PLUGIN_PATH QT_QPA_PLATFORM_PLUGIN_PATH QML2_IMPORT_PATH
+# Each requirement is tested by using it, not by asking for a package name.
+python_works() {
+    "$python" -I -c 'import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null
+}
+library_present() {
+    local libraries
+    libraries=$(PATH="$PATH:/usr/sbin:/sbin" ldconfig -p 2>/dev/null) || return 1
+    [[ "$libraries" == *[[:space:]]"$1"[.0-9]*' (libc6,x86-64'* ]]
+}
+# What PySide6 expects from the system. A desktop usually has all of it except xcb-cursor.
+qt_libraries_present() {
+    local name
+    for name in GL EGL xkbcommon-x11 gthread-2.0 fontconfig dbus-1 xcb-cursor xcb-icccm xcb-keysyms xcb-xkb xcb-shape; do
+        library_present "lib$name.so" || return 1
+    done
+}
+# The headers, the calls and the libraries of a game build (anyps3/native_build.py --vulkan).
+# A static glslang needs SPIRV-Tools as well.
+graphics_build_works() { graphics_links || graphics_links -lSPIRV-Tools-opt -lSPIRV-Tools; }
+graphics_links() {
+    c++ -std=c++17 -x c++ - -x none -o /dev/null \
+        -lvulkan -lglslang -lSPIRV -lglslang-default-resource-limits "$@" >/dev/null 2>&1 <<'CPP'
+#include <vulkan/vulkan.h>
+#include <glslang/Include/glslang_c_interface.h>
+#include <glslang/Public/resource_limits_c.h>
+#include <glslang/build_info.h>
+int main() {
+    VkInstance instance;
+    VkInstanceCreateInfo info{};
+    glslang_program_t* program = glslang_program_create();
+    glslang_program_SPIRV_generate(program, GLSLANG_STAGE_VERTEX);
+    return glslang_initialize_process() && glslang_default_resource() && !vkCreateInstance(&info, nullptr, &instance);
+}
+CPP
+}
+find_missing() {
+    missing=()
+    command -v git >/dev/null || missing+=(git)
+    command -v flock >/dev/null || missing+=(flock)
+    python_works || missing+=(python)
+    command -v c++ >/dev/null || missing+=(compiler)
+    graphics_build_works || missing+=(graphics)
+    library_present libSDL2-2.0.so || missing+=(sdl2)
+    qt_libraries_present || missing+=(qt)
+}
+# Distribution family, from os-release: a package manager's command alone proves nothing.
+distribution() {
+    local ID='' ID_LIKE='' name
+    [[ -e /run/ostree-booted ]] && return   # an image-based system: packages belong in a container
+    # shellcheck disable=SC1090
+    . "${ANYPS3_INSTALLER_OS_RELEASE:-/etc/os-release}" 2>/dev/null || return 0
+    for name in $ID $ID_LIKE; do
+        case "$name" in
+            arch|debian|fedora) echo "$name"; return ;;
+            ubuntu) echo debian; return ;;
+            suse|opensuse*) echo suse; return ;;
+        esac
+    done
+}
+packages_for() {
+    case "$1:$2" in
+        *:git) echo git ;;
+        *:flock) echo util-linux ;;
+        arch:python) echo python ;;            debian:python) echo python3 python3-venv ;;
+        fedora:python|suse:python) echo python3 ;;
+        arch:compiler) echo gcc ;;             debian:compiler) echo g++ libc6-dev ;;
+        fedora:compiler|suse:compiler) echo gcc-c++ ;;
+        arch:graphics) echo vulkan-headers vulkan-icd-loader glslang ;;
+        debian:graphics) echo libvulkan-dev glslang-dev spirv-tools ;;
+        fedora:graphics) echo vulkan-headers vulkan-loader-devel glslang-devel spirv-tools-devel ;;
+        suse:graphics) echo vulkan-devel glslang-devel ;;
+        arch:sdl2) echo sdl2-compat ;;         debian:sdl2) echo libsdl2-2.0-0 ;;
+        fedora:sdl2) echo SDL2 ;;              suse:sdl2) echo libSDL2-2_0-0 ;;
+        arch:qt) echo libglvnd libxkbcommon-x11 glib2 fontconfig dbus xcb-util-cursor xcb-util-wm xcb-util-keysyms ;;
+        debian:qt) echo libgl1 libegl1 libxkbcommon-x11-0 libglib2.0-0 libfontconfig1 libdbus-1-3 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-xkb1 libxcb-shape0 ;;
+        fedora:qt) echo libglvnd-glx libglvnd-egl libxkbcommon-x11 glib2 fontconfig dbus-libs xcb-util-cursor xcb-util-wm xcb-util-keysyms ;;
+        suse:qt) echo Mesa-libGL1 Mesa-libEGL1 libxkbcommon-x11-0 libgthread-2_0-0 fontconfig libdbus-1-3 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-xkb1 libxcb-shape0 ;;
+    esac
+}
+install_missing() {
+    local family item answer packages=() command=()
+    family=$(distribution)
+    printf 'Missing on this system: %s\n' "${missing[*]}"
+    if [[ -z "$family" ]]; then
+        printf 'Automatic installation does not know this distribution. Install these with its package manager.\n'
+        return
+    fi
+    for item in "${missing[@]}"; do
+        read -r -a answer <<<"$(packages_for "$family" "$item")"
+        packages+=("${answer[@]}")
+    done
+    case "$family" in
+        arch) command=(sudo pacman -S --needed --noconfirm "${packages[@]}") ;;
+        debian) command=(sudo apt-get install -y "${packages[@]}") ;;
+        fedora) command=(sudo dnf install -y "${packages[@]}") ;;
+        suse) command=(sudo zypper --non-interactive install "${packages[@]}") ;;
+    esac
+    printf 'They can be installed with:\n  %s\n' "${command[*]}"
+    if [[ $system_packages == no ]]; then return; fi
+    if [[ $system_packages == ask ]]; then
+        # Standard input is this script when it is piped from curl.
+        if ! { exec 8<>/dev/tty; } 2>/dev/null; then
+            printf 'There is no terminal to ask on. Run the command yourself, or use --yes.\n'
+            return
+        fi
+        printf 'Run this command now? [y/N] ' >&8
+        read -r -u 8 answer || answer=
+        exec 8>&-
+        if [[ ! "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]; then return; fi
+    fi
+    if ! command -v sudo >/dev/null; then
+        printf 'sudo is not available. Run the command above as root without it.\n'
+        return
+    fi
+    if [[ $family == debian ]]; then sudo apt-get update </dev/null || true; fi
+    "${command[@]}" </dev/null || printf 'The package manager reported an error (see above). Updating the system first often helps.\n'
+}
+find_missing
+if ((${#missing[@]})); then
+    install_missing
+    hash -r
+    find_missing
+fi
+for item in ${missing[@]+"${missing[@]}"}; do
+    case "$item" in
+        python) die 'Python 3.11+ with venv and ensurepip is required. If your system has a newer one under another name, use --python.' ;;
+        git|flock) die "Missing $item; install it with your distribution's package manager." ;;
+        *) printf 'Warning: %s is still missing. The app installs, but building or playing games will fail until it is there.\n' "$item" >&2 ;;
+    esac
+done
+if ! compgen -G '/usr/share/vulkan/icd.d/*.json' >/dev/null && ! compgen -G '/etc/vulkan/icd.d/*.json' >/dev/null; then
+    printf 'Warning: no Vulkan driver was found. Install the one for your graphics card; this script does not choose it for you.\n' >&2
+fi
 # PIP_TARGET/PIP_PREFIX and user configuration can otherwise redirect a venv
 # installation into a development tree. Package sources must be explicit.
 for variable in ${!PIP_@}; do unset "$variable"; done
@@ -53,8 +189,6 @@ if [[ -n "$wheelhouse" ]]; then
     wheelhouse=$(cd "$wheelhouse" && pwd -P)
     pip_options=(--no-index --find-links "$wheelhouse")
 fi
-"$python" -I -c 'import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 11) else 1)' \
-    || die 'Python 3.11+ with venv and ensurepip is required (Debian/Ubuntu: python3-venv).'
 
 data_dir=${XDG_DATA_HOME:-$HOME/.local/share}
 config_dir=${XDG_CONFIG_HOME:-$HOME/.config}/anyps3-app

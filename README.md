@@ -45,21 +45,21 @@ Details and evidence: [current state](docs/knowledge/CURRENT.md) and [progress l
 
 ## Quickstart: install the desktop app
 
-**1. Install the prerequisites** with your distribution's package manager:
-
-- Git, curl and Python 3.11 or newer with `venv` (`python3-venv` on Debian and Ubuntu)
-- GCC with C++17, and the development packages of SDL2, Vulkan and glslang (including SPIRV)
-- a Vulkan driver for your GPU, and a working systemd user session
-
-**2. Install AnyPS3** as your normal user, without sudo:
+**1. Install AnyPS3.** Run this as your normal user:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/maceeek/AnyPS3/main/scripts/install.sh | bash
 ```
 
-**3. Start it** from the application menu, or with `~/.local/bin/anyps3-gui`.
+The script checks what your system is missing (Git, Python 3.11+, GCC, SDL2, Vulkan and glslang development files, Qt libraries).
+It shows the command that installs it and **asks before running it with sudo**. This works on systems based on Arch, Debian, Ubuntu,
+Fedora and openSUSE; elsewhere it lists what to install yourself. The app itself is installed for your user only, without sudo.
 
-**4. Import, build and play:**
+You also need the Vulkan driver of your graphics card, which the script does not choose for you, and a working systemd user session.
+
+**2. Start it** from the application menu, or with `~/.local/bin/anyps3-gui`.
+
+**3. Import, build and play:**
 
 1. Choose **Import game…** and select your disc image. The wizard explains the [keys](docs/manager/README.md#key-setup) it needs.
 2. Wait for the import and the build. The game page shows the progress, and they continue if you close the app.

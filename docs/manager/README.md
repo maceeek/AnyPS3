@@ -12,8 +12,13 @@ curl -fsSL https://raw.githubusercontent.com/maceeek/AnyPS3/main/scripts/install
 ~/.local/bin/anyps3-gui
 ```
 
-Rerun the installation command to update from `main`, then reopen the GUI. Installation is per-user;
-no sudo or virtual-environment activation is needed. The installer checks Python, Qt and game profiles
+The installer tests for each system requirement (Git, `flock`, Python 3.11+ with `venv`, a C++ compiler, linking against
+Vulkan and glslang, SDL2 and Qt's system libraries). If something is missing, it prints the command for `pacman`, `apt-get`, `dnf`
+or `zypper` and asks in the terminal before running it with sudo. `--yes` skips the question, `--no-system-packages` only prints
+the command. Unknown and image-based (ostree) distributions get the list without an installation. It never installs a GPU driver.
+
+Rerun the installation command to update from `main`, then reopen the GUI. The app is installed per user;
+no virtual-environment activation is needed. The installer checks Python, Qt and game profiles
 before switching the app to a new source snapshot. Old snapshots remain available to existing jobs.
 App updates preserve game builds and saves; choose **Rebuild…** to use a newer runtime for a title.
 
@@ -39,7 +44,7 @@ a development environment. `--wheelhouse /path/to/wheels` uses predownloaded dep
 wheels instead of PyPI. If an installation path contains `$`, choose an `XDG_DATA_HOME` without it;
 setuptools treats dollar signs as variable references during editable installation.
 
-If the GUI cannot load its X11/Wayland plugin, install the distribution's native Qt dependencies
+If the GUI still cannot load its X11/Wayland plugin, install the distribution's native Qt dependencies
 (including `xcb-cursor` for X11); see [Qt's Linux requirements](https://doc.qt.io/qt-6/linux-requirements.html).
 For build/run prerequisites and available resources:
 

@@ -76,6 +76,15 @@ def icf_flags() -> list[str]:
     return ['-fuse-ld=lld', '-Wl,--icf=all'] if value == '1' and os.name == 'posix' and shutil.which('ld.lld') else []
 
 
+def graphics_libraries() -> tuple[str, ...]:
+    """Link options of the Vulkan graphics backend. Debian, Ubuntu and Fedora ship glslang only as static libraries, whose own
+    dependency SPIRV-Tools must then be named; a shared glslang (Arch, openSUSE) brings it along."""
+    found = subprocess.run(['c++', '-print-file-name=libglslang.so'], capture_output=True, text=True, check=True).stdout.strip()
+    static = not os.path.isabs(found)   # the compiler returns the bare name of a file it cannot find
+    return ('-lvulkan', '-lglslang', '-lSPIRV', '-lglslang-default-resource-limits',
+            *(('-lSPIRV-Tools-opt', '-lSPIRV-Tools') if static else ()))
+
+
 def compile_units(sources: list[Path], output: Path, *, flags=FLAGS, defines=(), libraries=(),
                   jobs: int | None = None, objects: Path | None = None) -> dict:
     """Compile each source in parallel to objects, link, return a timing report.
@@ -162,7 +171,7 @@ def main():
     report = compile_units(unit_sources(args.bundle), args.output or args.bundle/'program', jobs=args.jobs,
                            flags=(*FLAGS, *shlex.split(args.extra_flags)),
                            defines=('ANYPS3_VULKAN', 'ANYPS3_RSX_VK') if rsx_vk else ('ANYPS3_VULKAN',) if args.vulkan else (),
-                           libraries=('-lvulkan', '-lglslang', '-lSPIRV', '-lglslang-default-resource-limits') if rsx_vk else ('-lvulkan',) if args.vulkan else ())
+                           libraries=graphics_libraries() if rsx_vk else ('-lvulkan',) if args.vulkan else ())
     (args.bundle/'compile.json').write_text(json.dumps(report, indent=2)+'\n')
     print(json.dumps({k: report[k] for k in ('link_seconds', 'total_seconds')}))
 
