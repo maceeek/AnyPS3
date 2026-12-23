@@ -53,6 +53,9 @@ struct PpuState : PpuContext {
  struct Group {std::uint64_t id=0,join_cause=0;unsigned state=0;};
  struct {std::vector<Group> groups;} spu;
  struct {struct {std::vector<unsigned> parked;} vsh_ui;} settings;
+ // Host disk operations in flight (native_fs.py): completion time by guest thread; the wait id is the descriptor.
+ struct {std::map<unsigned,std::uint64_t> io;unsigned descriptor=0;
+  bool io_ready(unsigned thread,std::uint32_t id)const;} fs;
  GuestMemory memory;std::set<std::uint64_t> mutexes;
  std::vector<PpuContext> ppu_threads;
  bool module_loading=false,reschedule=false;unsigned execution=0;
@@ -66,6 +69,10 @@ struct SpuServiceScope {SpuServiceScope(PpuState&,bool){}};
 struct ExecutionScope {ExecutionScope(unsigned&,ExecutionPhase){}};
 static std::uint64_t clock_us=1000,engine_advance_us=0;
 static bool peer_on_sleep=false;
+using FixtureFs=decltype(PpuState::fs);
+bool FixtureFs::io_ready(unsigned thread,std::uint32_t id)const{
+ assert(id==descriptor);const auto own=io.find(thread);return own!=io.end() && clock_us>=own->second;
+}
 static unsigned audio_calls=0,spu_calls=0,rsx_calls=0;
 static PpuState* running=nullptr;
 static std::vector<std::uint64_t> sleeps;
@@ -135,11 +142,23 @@ int main(){
   s.wait_kind=s.ppu_threads[0].wait_kind=2;s.wait_id=s.ppu_threads[0].wait_id=7;
   s.wait_deadline=s.ppu_threads[0].wait_deadline=999;ppu_schedule(s,true);
   assert(sleeps.empty() && s.thread_id==1 && !s.wait_timed_out && !s.wait_kind);}
+ // A disk operation in flight is polled every 100 us, with no deadline and no audio, until it completes.
+ {PpuState s;reset(s,false,0,false);s.wait_kind=s.ppu_threads[0].wait_kind=14;s.wait_id=s.ppu_threads[0].wait_id=5;
+  s.fs.descriptor=5;s.fs.io.emplace(1,1250);ppu_schedule(s,true);
+  assert(sleeps==(std::vector<std::uint64_t>{100,100,100}) && s.thread_id==1 && !s.wait_kind && !s.wait_timed_out);}
+ // A completed one resumes its thread at once.
+ {PpuState s;reset(s,false,0,false);s.wait_kind=s.ppu_threads[0].wait_kind=14;s.wait_id=s.ppu_threads[0].wait_id=5;
+  s.fs.descriptor=5;s.fs.io.emplace(1,1000);ppu_schedule(s,true);
+  assert(sleeps.empty() && s.thread_id==1 && !s.wait_kind);}
+ // It cannot hide an earlier deadline of another thread.
+ {PpuState s;reset(s,false,1030,false);s.ppu_threads[1].wait_kind=14;s.ppu_threads[1].wait_id=5;
+  s.fs.descriptor=5;s.fs.io.emplace(2,1250);ppu_schedule(s,true);
+  assert(sleeps==std::vector<std::uint64_t>{30} && s.thread_id==1 && s.ppu_threads[1].wait_kind==14);}
  {PpuState s;reset(s,false,0,false);bool stopped=false;
   try{ppu_schedule(s,true);}catch(const std::runtime_error&){stopped=true;}
   assert(stopped && sleeps.empty());}
  assert(audio_calls && spu_calls && rsx_calls);
- std::puts("PASS 13 scheduler deadline/audio/expiry/peer cases");
+ std::puts("PASS 16 scheduler deadline/audio/disk/expiry/peer cases");
 }
 '''
 
@@ -165,7 +184,7 @@ class SchedulerIdleDeadlineTests(unittest.TestCase):
             self.assertEqual(build.returncode,0,build.stderr)
             run = subprocess.run([str(root/'scheduler')],capture_output=True,text=True,timeout=5)
             self.assertEqual(run.returncode,0,run.stderr)
-            self.assertIn('PASS 13 scheduler',run.stdout)
+            self.assertIn('PASS 16 scheduler',run.stdout)
 
 
 if __name__ == '__main__':

@@ -84,8 +84,9 @@ The HIRES9 PPU memory and block-head cuts and the HIRES8 jump tables have no swi
 2. **720p walk** with the current build; the last figure is from 1037.
 3. **Respawn hitch**, if it matters: guest loads checked by the MMU (estimated gain ≤ 15 %, see the record).
 4. **Dots along floor edges** (older image issue): find the draw that produces them.
-5. **Tests that fail on `main`** (also before the 1080p work, same failures on a clean copy): `test_ppu_block` (step limit),
-   `test_scheduler_idle_deadline` (its excerpt does not compile), `test_services` (TLS/mutex contracts).
+5. ~~Tests that fail on `main`~~ fixed on 2026-12-23. All three were outdated tests, not runtime faults: `test_ppu_block` assumed the
+   old 4096-instruction quantum (now checked at 65536 and 4096), the `test_scheduler_idle_deadline` fixture lacked the disk
+   operations of `native_fs.py` (added, with three disk cases), `test_services` hit its 30 s compile limit (now 300 s).
 6. **Hybrid processors** (fast and slow cores behind one L3) are not told apart; needs such a machine.
 
 ## Refuted — do not repeat (with the round that showed it)

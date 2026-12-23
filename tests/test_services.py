@@ -111,8 +111,9 @@ int main() {
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory); cpp, binary = root/'services.cpp', root/'services'
             cpp.write_text(source)
+            # The whole runtime in one unit: about 16 s on an idle PC, over 30 s under load.
             build = subprocess.run(['c++','-std=c++17','-O1','-Wall','-Wextra','-Werror',str(cpp),'-o',str(binary)],
-                                   capture_output=True,text=True,timeout=30)
+                                   capture_output=True,text=True,timeout=300)
             self.assertEqual(build.returncode,0,build.stderr)
             run = subprocess.run([str(binary)],capture_output=True,text=True,timeout=5)
             self.assertEqual(run.returncode,0,run.stderr)
