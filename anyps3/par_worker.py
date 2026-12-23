@@ -207,7 +207,8 @@ struct NativeSpuWorker {
     void launch(){
         if(launch_fault)launch_fault(*this);
         enabled=true;
-        thread=std::thread([this]{
+        anyps3_slice::check_settings(); // an invalid setting stops here, not inside the lane
+        thread=std::thread([this]{anyps3_slice::compute_thread();
             current=this;
             std::unique_lock<std::mutex> lock(mutex);
             try{

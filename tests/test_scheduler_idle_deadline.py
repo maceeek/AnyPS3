@@ -150,7 +150,7 @@ class SchedulerIdleDeadlineTests(unittest.TestCase):
         path = Path(os.environ.get('ANYPS3_SCHEDULER_TEST_SOURCE',
                                    Path(__file__).resolve().parents[1]/'anyps3/threads.py'))
         threads = load_threads(path)
-        start = threads.CPP.index('[[maybe_unused]] static void ppu_schedule(')
+        start = threads.CPP.index('template<class Object> static const Object* ppu_wait_object(')
         end = threads.CPP.index('\n#include <csignal>', start)
         scheduler = threads.CPP[start:end]
         # Replace only the host sleep boundary; clock/engines are named fixture seams.

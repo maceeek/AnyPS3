@@ -77,13 +77,14 @@ static void scene(const char* path){
 // Load/expand round trip (ANYPS3_RENDER_SCALE_MSAA_LOAD=1 with the 4-sample TEST HOOK, runs on lavapipe): distinct plane
 // contents -> working image (graphics_ms_load) -> planes (expand on the readback). The working image is first cleared to a
 // sentinel, so planes equal to the uploaded values prove that the load wrote every sample from its own plane.
-static void roundtrip(){
+static void roundtrip(VkFormat format){
  setenv("ANYPS3_RENDER_SCALE","2",1);
  NativeVulkan vk;auto b=vk.graphics_batch(8*1024*1024);
- auto color=vk.graphics_image(*b,VK_FORMAT_R8G8B8A8_UNORM,8,8,4),depth=vk.graphics_image(*b,VK_FORMAT_D24_UNORM_S8_UINT,8,8,4,true);
+ auto color=vk.graphics_image(*b,format,8,8,4),depth=vk.graphics_image(*b,VK_FORMAT_D24_UNORM_S8_UINT,8,8,4,true);
  auto cv=color->visual,dv=depth->visual;const unsigned n=16*16*4;
  std::vector<std::uint32_t> c(n),d(n);std::vector<std::uint8_t> s(n);std::uint32_t r=7;
  for(unsigned i=0;i<n;++i){r=r*1664525u+1013904223u;c[i]=r;d[i]=(r>>3)&0xffffffu;s[i]=std::uint8_t(r>>24);}
+ for(unsigned i=0;i<256;++i)c[i]=i|(255-i)<<8|((i*7)&255)<<16|i<<24;   // every 8-bit value (sRGB decode/encode must be exact)
  d[0]=0;d[1]=0xffffff;d[2]=0x800000;d[3]=0x7fffff;s[0]=0;s[1]=255;
  vk.graphics_transfer(*b,cv,VK_IMAGE_ASPECT_COLOR_BIT,4,c.data());vk.graphics_transfer(*b,dv,VK_IMAGE_ASPECT_DEPTH_BIT,4,d.data());vk.graphics_transfer(*b,dv,VK_IMAGE_ASPECT_STENCIL_BIT,1,s.data());
  if(!vk.graphics_ms_prepare(*b,cv) || !vk.graphics_ms_prepare(*b,dv) || !cv->ms_load || !dv->ms_load || !dv->ms_load_bits)throw std::runtime_error("no loadable working image");
@@ -100,10 +101,33 @@ static void roundtrip(){
   if(gc!=c[i] || bytes[as+i]!=s[i]){std::fprintf(stderr,"sample %u colour %08x/%08x stencil %u/%u\n",i,gc,c[i],bytes[as+i],s[i]);throw std::runtime_error("load/expand round trip differs");}
   worst=std::max<unsigned>(worst,gd>d[i]?gd-d[i]:d[i]-gd);}
  if(worst>2)throw std::runtime_error("load/expand depth differs by "+std::to_string(worst));
- std::printf("ROUNDTRIP loads=%llu expands=%llu bit_expands=%llu depth_worst=%u colour/stencil exact over %u samples\n",(unsigned long long)vk.graphics_ms_loads.load(),
+ std::printf("ROUNDTRIP format=%u loads=%llu expands=%llu bit_expands=%llu depth_worst=%u colour/stencil exact over %u samples\n",unsigned(format),(unsigned long long)vk.graphics_ms_loads.load(),
   (unsigned long long)vk.graphics_ms_expands.load(),(unsigned long long)vk.graphics_ms_bit_expands.load(),worst,n);
 }
-int main(int,char** argv){try{if(!std::strcmp(argv[1],"roundtrip"))roundtrip();else scene(argv[1]);}catch(const std::exception& e){std::fprintf(stderr,"MSAA TEST STOP %s\n",e.what());return 1;}}
+// Thin slivers with steep varyings, evaluated at the pixel centre as the generated fragment shaders do: a sample that a sliver covers
+// must get the same colour in both paths, also where the pixel centre lies outside the sliver. Prints one line per differing sample.
+static void slivers(const char* path){
+ setenv("ANYPS3_RENDER_SCALE","2",1);NativeVulkan vk;auto b=vk.graphics_batch(8*1024*1024);
+ NativeVulkan::GraphicsState s{};s.width=s.height=16;s.samples=2;s.colors=1;s.scale_visual=true;s.ms_ok=true;s.color=VK_FORMAT_R8G8B8A8_UNORM;s.scissor={{0,0},{16,16}};s.blend[0].colorWriteMask=15;
+ const std::array<std::array<float,2>,4> positions{{{.75f,.75f},{.25f,.25f},{0,0},{0,0}}};
+ const std::string fs=R"GLSL(#version 450
+ layout(push_constant) uniform Params{vec2 extent;vec2 shift;uint plane;layout(offset=56) vec2 raster_scale_;};
+ layout(location=0) in vec4 varying_[16];layout(location=0) out vec4 c;
+ void main(){vec4 v=interpolateAtOffset(varying_[0],-shift);c=vec4(v.xyz*.25+.375,1);}
+ )GLSL";
+ const auto vs=rsxgraphics::vertex_source();auto color=vk.graphics_image(*b,s.color,16,16,2);std::array<std::shared_ptr<NativeVulkan::GraphicsImage>,4> images{color};
+ const VkClearColorValue black{};
+ for(unsigned frame=0;frame<2;++frame){vk.graphics_clear_image(*b,color,black,0,0,VK_IMAGE_ASPECT_COLOR_BIT);
+  std::vector<unsigned> data(16);data[3]=16;unsigned count=0;
+  auto vertex=[&](float x,float y,float u,float v,float w){const auto at=data.size();data.resize(at+68);const float p[8]={x,y,.5f,1.f/w,u,v,.5f,1};for(unsigned k=0;k<8;++k)data[at+k]=rsxdraw::float_bits(p[k]);++count;};
+  for(unsigned i=0;i<7;++i){const float y=1.1f+2*i,h=.09f+.06f*i;   // a strip of h native pixels: v runs 0..1 across it
+   vertex(.2f,y,0,0,1);vertex(15.7f,y+.8f,1,0,2.5f);vertex(.2f,y+h,0,1,1);vertex(15.7f,y+.8f,1,0,2.5f);vertex(15.7f,y+.8f+h,1,1,2.5f);vertex(.2f,y+h,0,1,1);}
+  vk.graphics_draw(*b,s,images,{},vs,fs,data,count,positions);}
+ const auto at=vk.graphics_transfer(*b,color->visual,VK_IMAGE_ASPECT_COLOR_BIT,4);vk.graphics_finish(*b);
+ std::FILE* out=std::fopen(path,"wb");std::fwrite(static_cast<const unsigned char*>(b->map)+at,1,32*32*2*4,out);std::fclose(out);
+ std::printf("MSAA images=%llu draws=%llu\n",(unsigned long long)vk.graphics_ms_images.load(),(unsigned long long)vk.graphics_ms_draws.load());
+}
+int main(int argc,char** argv){try{if(argc>2){slivers(argv[1]);return 0;}if(!std::strcmp(argv[1],"roundtrip")){roundtrip(VK_FORMAT_R8G8B8A8_UNORM);roundtrip(VK_FORMAT_R8G8B8A8_SRGB);}else scene(argv[1]);}catch(const std::exception& e){std::fprintf(stderr,"MSAA TEST STOP %s\n",e.what());return 1;}}
 '''
 
 VISUAL, NATIVE = 32 * 32 * 2, 16 * 16 * 2
@@ -167,8 +191,16 @@ class VisualMsaaTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertNotIn('Validation Error', result.stdout + result.stderr)
             self.assertNotIn('Validation Warning', result.stdout + result.stderr)
-            self.assertIn('ROUNDTRIP loads=2 ', result.stdout)
+            self.assertEqual(result.stdout.count(' loads=2 '), 2, result.stdout)
             print(result.stdout, flush=True)
+            nvidia = Path('/usr/share/vulkan/icd.d/nvidia_icd.json')
+            if nvidia.exists():
+                env.pop('ANYPS3_VK_DEVICE', None)
+                env.update(VK_DRIVER_FILES=str(nvidia))
+                result = subprocess.run([str(root / 'test'), 'roundtrip'], capture_output=True, text=True, env=env, timeout=180)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout.count(' loads=2 '), 2, result.stdout)
+                print('NVIDIA ' + result.stdout, flush=True)
 
     def test_msaa_matches_planes(self):
         with tempfile.TemporaryDirectory() as d:

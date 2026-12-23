@@ -11,8 +11,22 @@ MEMBERS = r'''
         return !v || !std::strcmp(v,"1");}();return on;}
     struct ImageMemo {std::vector<unsigned> key;const void* identity=nullptr;bool planned=false;std::uint64_t origin_size=0,size=0,revision=0,id=0;std::size_t position=0;};
     std::array<ImageMemo,8> image_memo{};
+    // The same hit by content number: equal numbers mean equal lookup inputs (Texture::content), so the key is not even built.
+    struct ContentMemo {std::uint64_t content=0,revision=0,id=0;std::size_t position=0;};
+    std::array<ContentMemo,1024> content_memo{};std::uint64_t content_hits=0;
+    RawTexture& memoized_raw(std::size_t position,std::uint64_t id){
+        if(position>=raw_textures.size() || raw_textures[position].id!=id)throw std::runtime_error("RSX texture image memo outlived its raw entry");
+        return raw_textures[position];
+    }
+    static constexpr std::uint64_t upload_scratch_limit=16*1024*1024;
+    std::shared_ptr<GuestBacking> upload_scratch;
     std::shared_ptr<NativeVulkan::GraphicsImage> texture_image(const Texture& supplied){
         HostPhase phase(HostStage::texture_upload);
+        auto& known=content_memo[supplied.content%content_memo.size()];
+        if(supplied.content && texture_image_memo() && known.content==supplied.content && known.revision==raw_revision){
+            auto& entry=memoized_raw(known.position,known.id);
+            if(!raw_dirty(entry) && entry.trusted){if(fallback_stats().enabled)++fallback_stats().paths["texture_hit"];++content_hits;++raw_hits;entry.last_use=++resource_clock;return entry.image;}
+        }
         const auto* source=supplied.levels[0].data;const auto size=supplied.plan?supplied.plan->bytes:supplied.untiled?supplied.untiled->size():supplied.storage_size;
         std::uint64_t reuse=0;std::shared_ptr<RawTexture::DirtyInputs> dirty;
         std::shared_ptr<NativeVulkan::SampledImage> reusable_image;
@@ -26,9 +40,8 @@ MEMBERS = r'''
         const void* identity=t.plan?static_cast<const void*>(t.plan.get()):t.untiled?t.storage:source;
         auto& memo=image_memo[(reinterpret_cast<std::uintptr_t>(identity)>>4)%image_memo.size()];
         if(texture_image_memo() && memo.revision==raw_revision && memo.identity==identity && memo.planned==bool(t.plan) && memo.origin_size==t.storage_size && memo.size==size && memo.key==key){
-            if(memo.position>=raw_textures.size() || raw_textures[memo.position].id!=memo.id)throw std::runtime_error("RSX texture image memo outlived its raw entry");
-            auto& entry=raw_textures[memo.position];
-            if(!raw_dirty(entry) && entry.trusted){if(fallback_stats().enabled)++fallback_stats().paths["texture_hit"];++raw_hits;entry.last_use=++resource_clock;return entry.image;}
+            auto& entry=memoized_raw(memo.position,memo.id);
+            if(!raw_dirty(entry) && entry.trusted){if(t.content)known={t.content,raw_revision,memo.id,memo.position};if(fallback_stats().enabled)++fallback_stats().paths["texture_hit"];++raw_hits;entry.last_use=++resource_clock;return entry.image;}
         }
         const auto signature=sampled_key(key,identity,size,t.storage_size);
         auto matches=[&](const RawTexture& e){return e.image && e.key==key && (t.plan?e.plan==t.plan:e.origin==(t.untiled?t.storage:source)) && e.origin_size==t.storage_size && e.size==size;};
@@ -54,7 +67,8 @@ MEMBERS = r'''
                 same=std::memcmp(entry.snapshot.data(),current,size)==0;}
             if(same){if(fallback_stats().enabled)++fallback_stats().paths["texture_hit"];++raw_hits;entry.last_use=++resource_clock;
                 if(!snapshot_read && entry.trusted){memo.key=key;memo.identity=identity;memo.planned=bool(t.plan);memo.origin_size=t.storage_size;memo.size=size;
-                    memo.revision=raw_revision;memo.id=entry.id;memo.position=std::size_t(&entry-raw_textures.data());}
+                    memo.revision=raw_revision;memo.id=entry.id;memo.position=std::size_t(&entry-raw_textures.data());
+                    if(t.content)known={t.content,memo.revision,memo.id,memo.position};}
                 return entry.image;}
             if(entry.dirty_inputs){reuse=entry.id;dirty=entry.dirty_inputs;reusable_image=entry.image;}
             else erase_raw(&entry-raw_textures.data(),"snapshot_mismatch");
@@ -71,7 +85,15 @@ MEMBERS = r'''
             UploadWatch(Session& o,const Texture& t):owner(o),texture(t){if(t.plan && !owner.state.memory.concurrent())for(const auto& run:t.plan->runs)owner.watch_span(run.data,run.size,true);}
             ~UploadWatch(){if(texture.plan && !owner.state.memory.concurrent())for(const auto& run:texture.plan->runs)owner.watch_span(run.data,run.size,false);}
         } upload_watch(*this,t);
-        materialize_texture(state,t);source=t.levels[0].data;
+        // The gathered copy of a planned texture lives only until this function returns (the cache entry pins the plan's guest runs,
+        // not the copy), so one buffer serves them all. Not while another user holds it, and never for an outsized texture.
+        std::shared_ptr<GuestBacking> scratch;
+        if(t.plan && t.plan->bytes<=upload_scratch_limit && upload_scratch.use_count()<=1){
+            if(!upload_scratch || upload_scratch->capacity()<t.plan->bytes)
+                upload_scratch=std::make_shared<GuestBacking>(std::max<std::uint64_t>(t.plan->bytes,upload_scratch?std::min<std::uint64_t>(upload_scratch_limit,upload_scratch->capacity()*2):65536));
+            scratch=upload_scratch;
+        }
+        materialize_texture(state,t,std::move(scratch));source=t.levels[0].data;
         // Use native UNORM/FP16 where the prefilter values are exactly those
         // represented by the image. Other codecs become canonical FP32 once.
         const bool signed_input=(t.features&1) && t.signed_mask && !t.shadow;
@@ -99,7 +121,10 @@ MEMBERS = r'''
         if(batch->used+needed+(compute_upload?size+65536:0)+32*1024*1024>batch->capacity)submit_async("upload_capacity");
         trim_raw(reuse,needed);
         RawTexture entry{};entry.dirty_inputs=std::move(dirty);entry.plan=t.plan;entry.source=source;entry.origin=t.untiled?t.storage:source;entry.origin_size=t.storage_size;entry.size=size;entry.key=key;entry.last_use=++resource_clock;
-        if(t.untiled)entry.owners.push_back(t.untiled);
+        // A plan entry is found, watched, guarded and compared through its plan's runs and its snapshot. Keeping the gathered copy
+        // would pin a second host copy of every cached texture (up to raw_cache_limit) and unmap it at eviction.
+        if(t.plan && t.untiled)entry.source=nullptr;
+        else if(t.untiled)entry.owners.push_back(t.untiled);
         else for(const auto& region:state.maps){const auto p=reinterpret_cast<std::uintptr_t>(source),base=reinterpret_cast<std::uintptr_t>(region.bytes->data());
             if(p>=base && p-base<=region.bytes->size() && size<=region.bytes->size()-(p-base)){entry.owners.push_back(region.bytes);break;}}
         
@@ -115,7 +140,7 @@ MEMBERS = r'''
         if(!entry.trusted)entry.snapshot.assign(source,source+size);
         if(fallback_stats().enabled)++fallback_stats().paths[native_bc?"texture_block_upload":compute_upload?"texture_gpu_decode_upload":"texture_cpu_capacity_upload"];
         std::uint64_t device_offset=UINT64_MAX;
-        std::vector<std::uint8_t> pixels;std::vector<VkBufferImageCopy> copies;
+        std::vector<std::uint8_t> pixels;std::vector<VkBufferImageCopy> copies;if(native_bc)pixels.reserve(needed+16*t.levels.size());
         std::vector<unsigned> decode(2576,0);decode[0]=t.format;decode[1]=t.levels.size();decode[5]=bpp;decode[6]=native_depth?(t.format==0x90?1:2):0;
         decode[2065]=t.mip_count;decode[2064+11]=t.features;decode[2064+12]=t.signed_mask;decode[2064+29]=t.shadow;
         decode[2064+31]=decode.size();
@@ -146,10 +171,10 @@ MEMBERS = r'''
             }
         }
         if(compute_upload){
-            decode[2]=decode.size();const auto raw=decode.size();decode.resize(raw+(size+3)/4,0);std::memcpy(decode.data()+raw,source,size);
+            decode[2]=decode.size();
             output_bytes=(output_bytes+3)&~UINT64_C(3);
-            if(decode.size()*4+output_bytes+65536>batch->capacity)throw std::runtime_error("RSX texture decode exceeds arena capacity");
-            device_offset=vk.graphics_decode_texture(*batch,decode,output_bytes);
+            if(decode.size()*4+((size+3)&~UINT64_C(3))+output_bytes+65536>batch->capacity)throw std::runtime_error("RSX texture decode exceeds arena capacity");
+            device_offset=vk.graphics_decode_texture(*batch,decode,source,size,output_bytes);
         }
         VkSamplerCreateInfo sampler{};sampler.sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
         sampler.magFilter=t.mag==2?VK_FILTER_LINEAR:VK_FILTER_NEAREST;sampler.minFilter=(t.min==2 || t.min==4 || t.min==6)?VK_FILTER_LINEAR:VK_FILTER_NEAREST;

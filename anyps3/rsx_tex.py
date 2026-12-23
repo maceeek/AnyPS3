@@ -54,6 +54,9 @@ struct Texture {
     std::shared_ptr<NativeVulkan::GraphicsImage> resident_image;
 #endif
     bool alpha_kill=false;unsigned max_aniso=1,aniso_bias=0;
+    // Nonzero only on a copy of a session's configured metadata (Session::texture_metadata): a process-unique number of exactly
+    // these plan, layout and sampling values. Code that changes any of them on its copy clears it (materialize_texture does).
+    std::uint64_t content=0;
     // A fragment program samples a disabled unit (TEXTURE_CONTROL0 bit 31 clear): RPCS3 ffba2bf0 binds a
     // transparent-black null image with no texture control bits (VK/VKDraw.cpp:724-735, vkutils/scratch.cpp:58-110),
     // so every sample is vec4(0). Only the Vulkan graphics fragment path models it; valid stays false.
@@ -366,13 +369,18 @@ template<class State> static void read_texture_run(State& state,const TexturePla
     mapping.read(0,out,run.size);
 }
 // Materialize only for an upload/CPU consumer, after resource cache lookup.
-template<class State> static void materialize_texture(State& s,Texture& t){
+// scratch: storage for the gathered copy whose sole owner is the caller (or null). It must read as a fresh zero-filled backing, and the
+// caller may hand it over again only after every use of t's levels: a new backing costs a memfd, three mappings and its page faults.
+template<class State> static void materialize_texture(State& s,Texture& t,std::shared_ptr<GuestBacking> scratch={}){
+    t.content=0;
     if(!t.deferred)return;
     HostByteAccess exact_bytes{(t.plan->gathered || s.memory.concurrent()) && s.memory.host_access_observer.supports_exact_bytes.load(std::memory_order_acquire),true};
     if(host_stats().enabled)++host_stats().texture_materialize;
     for(const auto& run:t.plan->runs)s.memory.notify_host(run.data,run.size,false);
     const std::uint8_t* data=nullptr;
-    if(t.plan->gathered || s.memory.concurrent()){t.untiled=std::make_shared<GuestBacking>(t.plan->bytes);
+    if(t.plan->gathered || s.memory.concurrent()){
+        if(scratch){scratch->assign(t.plan->bytes,0);t.untiled=std::move(scratch);}
+        else t.untiled=std::make_shared<GuestBacking>(t.plan->bytes);
         if(s.memory.concurrent() && std::all_of(t.plan->runs.begin(),t.plan->runs.end(),[](const auto& run){return run.address!=UINT64_MAX;})){
             std::vector<GuestMemory::Range> mappings;mappings.reserve(t.plan->runs.size());
             std::vector<GuestMemory::HostSpan> declared;declared.reserve(t.plan->runs.size());
@@ -385,8 +393,7 @@ template<class State> static void materialize_texture(State& s,Texture& t){
             }
             if(!mappings.empty()){
                 ClaimTransfer transfer(mappings.front(),std::move(declared));
-                for(unsigned i=0;i<mappings.size();++i){const auto& mapping=mappings[i];auto bytes=transfer.claim->snapshot(mapping,0,mapping.size);
-                    std::copy(bytes.begin(),bytes.end(),t.untiled->data()+t.plan->runs[i].offset);}
+                for(unsigned i=0;i<mappings.size();++i){const auto& mapping=mappings[i];transfer.claim->snapshot_into(mapping,0,mapping.size,t.untiled->data()+t.plan->runs[i].offset);}
             }
         }else for(const auto& run:t.plan->runs){
             if(s.memory.concurrent() || HostByteAccess::active())read_texture_run(s,run,t.untiled->data()+run.offset);

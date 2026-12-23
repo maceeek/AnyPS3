@@ -44,6 +44,7 @@ class EmitOptions:
     max_steps: int
     gpr_locals: bool = True
     trace: bool = False
+    compact: bool = True
 
 
 GPR = re.compile(r'(?<![\w.])r\[(\d+)\]')
@@ -71,6 +72,11 @@ TRANSFER_PRIMARY = (16, 18)
 # or 1,1,1 / or 6,6,6 (low / medium-low thread priority) and or 28..31,28..31,28..31
 # (db8cyc..db16cyc). Guest wait loops are built from them.
 SPIN_HINTS = frozenset(0x7C000378 | (n << 21) | (n << 16) | (n << 11) for n in (1, 6, 28, 29, 30, 31))
+
+def identity(word):
+    """ori r0,r0,0 (the preferred no-op) and or rx,rx,rx (Rc=0) leave every register as it is."""
+    return word == 0x60000000 or (word & 0xfc0007ff) == 0x7c000378 and (word >> 21) & 31 == (word >> 16) & 31 == (word >> 11) & 31
+
 
 HELPERS_CPP = r'''
 // A block containing a guest spin hint issues one host spin-wait hint: the
@@ -213,24 +219,76 @@ def call_arguments(text, start):
 MEMORY_CALL = re.compile(r'\b(ppu_load|ppu_store|ppu_read_bytes|ppu_write_bytes)(?:<(\d+)>)?\(state,')
 
 
-def expand_memory(body, sync, address):
-    """Inline fast path; publication only on the out-of-line path (GNU statement expressions)."""
+LFS = re.compile(r'fp_widen\(static_cast<std::uint32_t>\(ppu_load<4>\(state, *([^()]+)\)\)\)')
+STFS = re.compile(r'\bppu_store<4>\(state, *([^(),]+), *fp_store_single\(([^()]+)\)\)')
+FP_LAZY = re.compile(r'\bfp_(add|multiply|divide|sqrt|fused)_lazy\(')
+FP_OP = {'add': 1, 'multiply': 2, 'divide': 3, 'sqrt': 4, 'fused': 5}
+
+
+def unlikely_unless(test, slow):
+    return f'if(__builtin_expect(!{test},0)){{{slow}}}'
+
+
+def expand_single(body, sync):
+    """lfs/stfs as one access with its conversion (ppu_compact.py); the slow paths convert like the lifted form."""
+    body = LFS.sub(lambda m: (f'({{const std::uint64_t ppu_a=({m[1]});std::uint64_t ppu_v;' + unlikely_unless(
+        'ppu_page_lfs(state,ppu_a,ppu_v)', f'{sync}ppu_v=fp_widen(static_cast<std::uint32_t>(ppu_load_slow(state,ppu_a,4)));') + 'ppu_v;})'), body)
+    return STFS.sub(lambda m: (f'({{const std::uint64_t ppu_a=({m[1]});' + unlikely_unless(
+        f'ppu_page_stfs(state,ppu_a,{m[2]})', f'{sync}ppu_store_slow(state,ppu_a,4,fp_store_single({m[2]}));') + '})'), body)
+
+
+def expand_fp(body, sync, address):
+    """Lazy FP arithmetic through the shared copies; PC/steps are published only for the exact form."""
+    m = FP_LAZY.search(body)
+    if not m:
+        return body
+    args, end = call_arguments(body, m.end())
+    kind, op = m[1], FP_OP[m[1]]
+    operands = {'add': 2, 'multiply': 2, 'divide': 2, 'sqrt': 1, 'fused': 3}[kind]
+    if args[0] != 'state' or len(args) < 1 + operands or any('_lazy' in a for a in args):
+        raise AnyPS3Error(f"Unexpected lazy FP helper form at 0x{address:08x}: {body}")
+    precision = args[1 + operands] if len(args) > 1 + operands else '53'
+    negate = args[5] if len(args) > 5 else 'false'
+    if precision not in ('24', '53') or negate not in ('true', 'false') or len(args) > (6 if kind == 'fused' else 2 + operands):
+        raise AnyPS3Error(f"Unexpected lazy FP helper form at 0x{address:08x}: {body}")
+    if negate == 'true':
+        op = 6
+    # fp_fused_lazy(state,a,c,b) computes a*c+b; fp_lazy takes (a,b,c).
+    names = [f'ppu_x{i}' for i in range(operands)]
+    order = {1: [names[0], '0', '0'], 2: [*names, '0'], 3: [names[0], names[-1], names[1] if operands > 1 else '0']}[operands]
+    code = ('({' + ''.join(f'const std::uint64_t {n}={a};' for n, a in zip(names, args[1:])) +
+            f'PpuFpResult ppu_f=ppu_fp_try<{op},{precision}>(state,{",".join(order)});' +
+            unlikely_unless('ppu_f.ok', f'{sync}ppu_f.value=fp_{kind}_lazy(state,{",".join([*names, *args[1 + operands:]])});') + 'ppu_f.value;})')
+    return body[:m.start()] + code + body[end:]
+
+
+def expand_memory(body, sync, address, compact=False):
+    """Fast path; publication only on the out-of-line path (GNU statement expressions).
+
+    compact: the shared access stubs (ppu_compact.py) instead of the inlined admission check.
+    """
     while True:
         m = MEMORY_CALL.search(body)
         if not m:
             return body
         args, end = call_arguments(body, m.end())
         helper, width = m[1], m[2]
+        scalar = 'ppu_page_' if compact else 'ppu_try_'
         if helper == 'ppu_load' and len(args) == 1:
-            code = (f'({{const std::uint64_t ppu_a=({args[0]});std::uint64_t ppu_v;if(__builtin_expect(!ppu_try_load<{width}>(state,ppu_a,ppu_v),0))'
-                    f'{{{sync}ppu_v=ppu_load_slow(state,ppu_a,{width});}}ppu_v;}})')
+            code = (f'({{const std::uint64_t ppu_a=({args[0]});std::uint64_t ppu_v;' + unlikely_unless(
+                f'{scalar}load<{width}>(state,ppu_a,ppu_v)', f'{sync}ppu_v=ppu_load_slow(state,ppu_a,{width});') + 'ppu_v;})')
         elif helper == 'ppu_store' and len(args) == 2:
-            code = (f'({{const std::uint64_t ppu_a=({args[0]});const std::uint64_t ppu_s=({args[1]});if(__builtin_expect(!ppu_try_store<{width}>(state,ppu_a,ppu_s),0))'
-                    f'{{{sync}ppu_store_slow(state,ppu_a,{width},ppu_s);}}}})')
+            code = (f'({{const std::uint64_t ppu_a=({args[0]});const std::uint64_t ppu_s=({args[1]});' + unlikely_unless(
+                f'{scalar}store<{width}>(state,ppu_a,ppu_s)', f'{sync}ppu_store_slow(state,ppu_a,{width},ppu_s);') + '})')
         elif helper in ('ppu_read_bytes', 'ppu_write_bytes') and len(args) == 3 and not width:
             kind = 'read' if helper == 'ppu_read_bytes' else 'write'
-            code = (f'({{const std::uint64_t ppu_a=({args[0]});const unsigned ppu_n=({args[2]});'
-                    f'if(__builtin_expect(!ppu_try_{kind}_bytes(state,ppu_a,{args[1]},ppu_n),0)){{{sync}ppu_{kind}_bytes_slow(state,ppu_a,{args[1]},ppu_n);}}}})')
+            # The quadword stubs need the alignment that lvx/stvx apply to the address.
+            if compact and args[2] == '16' and '& ~UINT64_C(15)' in body[:m.start()]:
+                test = f"ppu_page_{'lvx' if kind == 'read' else 'stvx'}(state,ppu_a&~UINT64_C(15),{args[1]})"
+            else:
+                test = f'ppu_try_{kind}_bytes(state,ppu_a,{args[1]},ppu_n)'
+            code = (f'({{const std::uint64_t ppu_a=({args[0]});const unsigned ppu_n=({args[2]});' + unlikely_unless(
+                test, f'{sync}ppu_{kind}_bytes_slow(state,ppu_a,{args[1]},ppu_n);') + '})')
         else:
             raise AnyPS3Error(f"Unexpected guest memory helper form at 0x{address:08x}: {body}")
         body = body[:m.start()] + code + body[end:]
@@ -243,8 +301,19 @@ class PageEmitter:
         self.by_address = by_address
         self.runtime_operation = runtime_operation
         self.pages = {}
+        self.loop_heads = self.tight_loops()
         # Largest block count; anyps3_entry derives the budget bound from it (head_bound()).
         self.max_count = 0
+
+    def tight_loops(self, span=256):
+        """Heads of the blocks inside a loop of at most `span` guest bytes (direct backward branch within one page)."""
+        inside = set()
+        for inst in self.by_address.values():
+            if inst.word >> 26 in TRANSFER_PRIMARY and not inst.word & 1 and inst.successors:
+                target = inst.successors[0]
+                if target <= inst.address < target + span and target >> 12 == inst.address >> 12:
+                    inside.update(a for a in range(target, inst.address + 4, 4) if a in self.heads)
+        return inside
 
     def head_bound(self):
         """K: below K steps no block can cross the budget (steps<K implies steps+count<=max_steps)."""
@@ -321,6 +390,8 @@ class PageEmitter:
             code.append("    ANYPS3_SPIN_HINT();")
         locals_ = {'lr_l', 'gpr1', 'gpr3'} if self.options.trace and self.options.gpr_locals else set()
         out, tail = [], None
+        # Straight-line code pays for its size, a tight loop for its instruction count: loops keep the inlined forms.
+        compact = self.options.compact and self.options.gpr_locals and first.address not in self.loop_heads
 
         def store(names):
             return ''.join(f'{field(n)}={n};' for n in sorted(names)) if self.options.gpr_locals else ''
@@ -342,6 +413,10 @@ class PageEmitter:
                 out.append(f"    {{ /* {inst.word:08x} {inst.mnemonic} */ {' '.join(lines)} }}")
                 tail = 'runtime'
                 break
+            if identity(inst.word) and not last:
+                # Counted like every instruction (steps per block), no register traffic.
+                out.append(f"    /* {inst.word:08x} {inst.mnemonic}: no-op */")
+                continue
             body = inst.cpp.replace('if (taken && state.pc == RETURN_SENTINEL) return;',
                                     'if (taken && state.pc == RETURN_SENTINEL) { state.returned=true; STEPS_FINAL STORE_ALL goto out; }')
             body = self.rewrite(body, inst.address)
@@ -350,12 +425,18 @@ class PageEmitter:
             # bclr/bcctr: the 32-bit target check publishes only on its throw
             # path (the only reader of the published PC/steps there).
             body = body.replace('checked_target(target)', 'PPU_CHECKED_TARGET')
-            calls = self.needs_sync(body)
+            lazy = FP_LAZY.search(body) is not None and compact
+            # lfs/stfs and the lazy FP form sync on their own slow paths; only the rest of the statement counts here.
+            calls = self.needs_sync(STFS.sub('', LFS.sub('0', FP_LAZY.sub('(', body))) if compact else body)
+            if compact:
+                body = expand_single(body, sync)
             body = body.replace('PPU_CHECKED_TARGET', f'({{if(__builtin_expect(target>UINT32_MAX,0)){{{sync}ppu_target_range();}}'
                                                       'static_cast<std::uint32_t>(target);})')
             if calls:
                 lines.append(sync)
-            body = expand_memory(body, sync, inst.address)
+            if lazy:
+                body = expand_fp(body, sync, inst.address)
+            body = expand_memory(body, sync, inst.address, compact)
             written = store(written_locals(body))
             lines.append(body.replace('STORE_ALL', written) + written)
             out.append(f"    {{ /* {inst.word:08x} {inst.mnemonic} */ {' '.join(lines)} }}")

@@ -110,23 +110,24 @@ static void masked_packed22(){
 }
 
 
+static constexpr unsigned entries=rsxgraphics::Session::texture_cache_entries;
 static void metadata_lru22(){
  PpuState s;setup_draw(s,8,8,32,false);texture_fp(s);auto& r=s.rsx.registers;auto& m=s.memory;
  r[0x1a18]=0x00010001;r[0x1840]=4;
- for(unsigned i=0;i<513;++i)m.store(0xc0004000+i*64,4,0xff000000u+i);
+ for(unsigned i=0;i<entries+1;++i)m.store(0xc0004000+i*64,4,0xff000000u+i);
  NativeVulkan vk;rsxgraphics::Session session(vk,s);session.observe();s.rsx.graphics_session=&session;
  auto texture=[&](unsigned i){r[0x1a00]=0x4000+i*64;return session.texture_metadata(0);};
- for(unsigned i=0;i<512;++i){auto t=texture(i);assert(rsxdraw::read_be(t.plan->runs.front().data,4)==0xff000000u+i);}
- assert(session.texture_metadata_misses==512 && session.texture_plans.size()==512);
+ for(unsigned i=0;i<entries;++i){auto t=texture(i);assert(rsxdraw::read_be(t.plan->runs.front().data,4)==0xff000000u+i);}
+ assert(session.texture_metadata_misses==entries && session.texture_plans.size()==entries);
  auto hot=texture(0);assert(session.texture_metadata_hits==1);
- (void)texture(512);assert(session.texture_metadata_misses==513 && session.texture_plans.size()==512);
- auto again=texture(0);assert(again.plan==hot.plan && session.texture_metadata_misses==513 && session.texture_metadata_hits==2);
- (void)texture(1);assert(session.texture_metadata_misses==514 && session.texture_plans.size()==512);
+ (void)texture(entries);assert(session.texture_metadata_misses==entries+1 && session.texture_plans.size()==entries);
+ auto again=texture(0);assert(again.plan==hot.plan && session.texture_metadata_misses==entries+1 && session.texture_metadata_hits==2);
+ (void)texture(1);assert(session.texture_metadata_misses==entries+2 && session.texture_plans.size()==entries);
  // Metadata retention never snapshots texture payload. A new BE producer byte
  // is immediately visible through the same exact physical plan.
  m.store(0xc0004000,4,0xcafebabe);again=texture(0);assert(again.plan==hot.plan && rsxdraw::read_be(again.plan->runs.front().data,4)==0xcafebabe);
  assert(session.texture_plan_bytes<=64*1024*1024);s.rsx.graphics_session=nullptr;
- std::puts("PASS metadata LRU: hot lowest address survives key513, cold key1 misses, fixed512/64MiB bounds and live BE payload");
+ std::puts("PASS metadata LRU: hot lowest address survives one key too many, cold key1 misses, fixed entry/64MiB bounds and live BE payload");
 }
 
 // Per-unit memo of the last metadata lookup: hits keep LRU order and sampling state live; an eviction of the memoized entry
@@ -136,7 +137,7 @@ static void metadata_memo22(){
  r[0x1a18]=0x00010001;r[0x1840]=4;
  for(unsigned reg:{0x1a04u,0x1a08u,0x1a0cu,0x1a10u,0x1a14u,0x1a18u,0x1a1cu}){r[reg+32]=r[reg];}
  r[0x1844]=r[0x1840];
- for(unsigned i=0;i<513;++i)m.store(0xc0004000+i*64,4,0xff000000u+i);
+ for(unsigned i=0;i<entries+1;++i)m.store(0xc0004000+i*64,4,0xff000000u+i);
  NativeVulkan vk;rsxgraphics::Session session(vk,s);session.observe();s.rsx.graphics_session=&session;
  auto texture=[&](unsigned unit,unsigned i){r[0x1a00+32*unit]=0x4000+i*64;return session.texture_metadata(unit);};
  auto t0=texture(0,0);auto t1=texture(0,0);assert(session.texture_metadata_misses==1 && session.texture_metadata_hits==1 && t1.plan==t0.plan);
@@ -144,13 +145,13 @@ static void metadata_memo22(){
  r[0x1a14]=(2u<<24)|(1u<<16);auto f=texture(0,0);assert(f.mag==2 && f.min==1 && f.plan==t0.plan);
  r[0x1a14]=(1u<<24)|(2u<<16);f=texture(0,0);assert(f.mag==1 && f.min==2 && session.texture_metadata_hits==3);
  auto u=texture(1,0);assert(u.plan==t0.plan && session.texture_metadata_misses==1 && session.texture_metadata_hits==4);
- // key 0 becomes the least recently used of 512 entries; a miss on unit 1 evicts it while unit 0's memo still names it
- for(unsigned i=1;i<512;++i)(void)texture(1,i);
- assert(session.texture_metadata_misses==512 && session.texture_plans.size()==512);
- (void)texture(1,512);assert(session.texture_metadata_misses==513 && session.texture_plans.size()==512 && !session.texture_plans.count({0x4000,r[0x1a04],r[0x1a18],r[0x1840]}));
+ // key 0 becomes the least recently used of all entries; a miss on unit 1 evicts it while unit 0's memo still names it
+ for(unsigned i=1;i<entries;++i)(void)texture(1,i);
+ assert(session.texture_metadata_misses==entries && session.texture_plans.size()==entries);
+ (void)texture(1,entries);assert(session.texture_metadata_misses==entries+1 && session.texture_plans.size()==entries && !session.texture_plans.count({0x4000,r[0x1a04],r[0x1a18],r[0x1840]}));
  m.store(0xc0004000,4,0xcafebabe);
- auto again=texture(0,0);assert(session.texture_metadata_misses==514 && rsxdraw::read_be(again.plan->runs.front().data,4)==0xcafebabe);
- auto hit=texture(0,0);assert(session.texture_metadata_misses==514 && hit.plan==again.plan);
+ auto again=texture(0,0);assert(session.texture_metadata_misses==entries+2 && rsxdraw::read_be(again.plan->runs.front().data,4)==0xcafebabe);
+ auto hit=texture(0,0);assert(session.texture_metadata_misses==entries+2 && hit.plan==again.plan);
  s.rsx.graphics_session=nullptr;
  std::puts("PASS metadata memo: repeated key hits with live sampling state, shared across units, evicted entry is a miss");
 }

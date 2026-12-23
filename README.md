@@ -1,136 +1,141 @@
 # AnyPS3
 
-Experimental static recompiler that ports PlayStation 3 games to native x86-64 Linux executables.
+AnyPS3 translates a PlayStation 3 game into a native Linux x86-64 program. The game's PPU and SPU code is converted to C++ ahead of
+time and compiled together with AnyPS3's own system-library runtime and Vulkan renderer. No separate emulator is running.
+
+**The project is experimental and supports one game so far:** Ratchet & Clank: A Crack in Time (BCES00511, version 01.00).
+No game data, firmware or keys are included.
+
+## Status
+
+*As of 2026-12-23. Test PC: Ryzen 9 9900X, GeForce RTX 4070 SUPER, Linux.*
+
+| Area | State |
+| --- | --- |
+| Boot, videos, main menu | Works |
+| Loading a save, first level (`great_clock_a`) | Playable with a controller |
+| Rest of the game | Not tested |
+| Saving | Works |
+| Controllers | Physical SDL controllers work. DualSense motion, rumble and the PS button are supported but not separately confirmed on a real DualSense |
+| Audio | SDL output, on by default in the desktop app |
+| Host system | Linux x86-64 with a Vulkan GPU driver |
+
+### Performance at 1440p
+
+Measured with build 1068 on 90-second scripted walks through the first level, at 2x internal resolution:
+
+| Route | Average FPS | Frames shown on time |
+| --- | --- | --- |
+| Original test route, 5 deaths per walk | 59.4 / 59.5 | 99.5 % / 99.6 % |
+| Platform route, 2 deaths per walk | 59.7 / 59.7 | 99.8 % / 99.8 % |
+
+The remaining losses fall almost entirely into the reload after a death. The platform route stays in a less demanding part of the level; one walk
+with the previous build in a demanding part ran without a single late frame. The project's own target of 59.7 FPS is therefore missed on the
+original route. Other hardware has not been measured.
+
+"2x" renders the game's 960×704 scene at 1920×1408 and scales it to a 2560×1440 output, so horizontal detail is below full 1440p.
+Standing still runs at 60 FPS at native 720p too; walking at 720p has not been measured again since the recent speedups.
+
+### Known issues
+
+- Each death causes a short hitch of about 7 frames while the game reloads.
+- Small regular dots appear along some floor edges, at every resolution.
+
+Details and evidence: [current state](docs/knowledge/CURRENT.md) and [progress log](docs/menu-progress.md).
 
 ## Quickstart: install the desktop app
 
-On **Linux x86-64**, install Git, curl and **Python 3.11+ with `venv`/`ensurepip`** using your
-distribution's package manager (`python3-venv` on Debian/Ubuntu). Then paste this into Bash,
-as your normal user:
+**1. Install the prerequisites** with your distribution's package manager:
+
+- Git, curl and Python 3.11 or newer with `venv` (`python3-venv` on Debian and Ubuntu)
+- GCC with C++17, and the development packages of SDL2, Vulkan and glslang (including SPIRV)
+- a Vulkan driver for your GPU, and a working systemd user session
+
+**2. Install AnyPS3** as your normal user, without sudo:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/maceeek/AnyPS3/main/scripts/install.sh | bash
 ```
 
-Open **AnyPS3** in your desktop's application menu, or launch it directly:
+**3. Start it** from the application menu, or with `~/.local/bin/anyps3-gui`.
 
-```bash
-~/.local/bin/anyps3-gui
-```
+**4. Import, build and play:**
 
-The installer downloads the app, PySide6 and the decryption library into a private Python environment.
-It does not require sudo or change system Python. **Rerun the same installation command to update**,
-then close and reopen the GUI. A failed download or dependency installation keeps the previous version active.
-Previous app versions stay on disk so an update does not remove files used by running jobs.
+1. Choose **Import ISO** and select your disc image. The wizard explains the [keys](docs/manager/README.md#key-setup) it needs.
+2. Wait for the import and the build. You can follow them in **Jobs**, and they continue if you close the app.
+3. Select the game and choose **Play**.
 
-1. Choose **Import ISO**, select your game disc image, then use the wizard's explained [key setup](docs/manager/README.md#key-setup) to choose JSON files, paste hex values, or explicitly download published keys from RPCS3.
-   If you already have this project's `local/ratchet` setup, **Adopt Ratchet** copies it into the library.
-2. Wait for import and compilation in **Jobs**. Closing the GUI leaves these jobs running.
-3. Select the title and choose **Play**. Use **Rebuild** after an app update to build with the new runtime;
-   saves stay separate from builds. **Saves** provides backup and restore.
+For 1440p, set the internal rendering resolution to 2× in the video settings; the default is native 720p. 1080p is not available yet. Audio can be turned off in the audio settings. The game places its threads on the
+processor by itself; leave the CPU set empty unless you want to limit it.
 
-Building and playing also need GCC with C++17, SDL2, Vulkan and glslang development libraries,
-a Vulkan GPU driver and a working systemd user session. The installer handles Python dependencies;
-install these native dependencies through your distribution. Review **Settings → Build** for memory
-and parallelism appropriate to your machine. Game audio is on by default for Play;
-turn it off in **Settings → Audio → Enable game audio** globally or per title.
+**Update:** run the install command again, reopen the app and choose **Rebuild**. Your saves are kept.
 
-**Experimental:** Ratchet & Clank: A Crack in Time (BCES00511, 01.00) is the only current target.
-The manager/GUI have synthetic integration coverage; a complete real-game import → build → play →
-rebuild → reload-save workflow and physical-controller gameplay remain unverified.
-Game data, firmware and keys are not included.
+A full import, build and play cycle through the app has not yet been verified with the real game; the app is tested with synthetic data.
+If something is missing, `~/.local/bin/anyps3-manager doctor` lists it. More help: [manager guide](docs/manager/README.md).
 
-### Separate from development
+### Where files are stored
 
-| Installed app data | Default location |
+| Content | Default location |
 | --- | --- |
-| Private source snapshots and Python environments | `~/.local/share/anyps3-app/` |
 | Game library, builds and saves | `~/.local/share/anyps3-library/` |
-| GUI preferences | `~/.config/anyps3-app/` |
-| Launch commands | `~/.local/bin/anyps3`, `anyps3-manager`, `anyps3-gui` |
+| App versions and their Python environments | `~/.local/share/anyps3-app/` |
+| App preferences | `~/.config/anyps3-app/` |
+| Commands | `~/.local/bin/anyps3`, `anyps3-manager`, `anyps3-gui` |
 
-The installer respects `XDG_DATA_HOME` and `XDG_CONFIG_HOME` and records those locations in its launchers.
-It never pulls into your development checkout or uses its virtual environment. Launchers ignore the current
-directory, `PYTHONPATH` and development Qt plugin paths. The installed library is separate from the source
-checkout's default `~/.local/share/anyps3` library. App updates do not import, rebuild or delete games or saves.
-
-See the [manager guide](docs/manager/README.md) for CLI commands, development setup and troubleshooting.
+`XDG_DATA_HOME` and `XDG_CONFIG_HOME` are respected. The installed app never touches a development checkout.
 
 ## How it works
 
-PPU (PowerPC) and SPU code is translated ahead of time to C++ and compiled together with our own LV2 kernel and
-system-library runtime and a Vulkan implementation of the RSX graphics pipeline. PPU code has no interpreter
-fallback; SPU code that only appears at run time (job overlays) runs in an exact interpreter until it reaches
-translated code. There is no separate emulator process.
+1. **Translate:** AnyPS3 analyses the game's executable, the firmware modules and the SPU programs and writes them out as C++.
+2. **Compile:** GCC builds that code together with the runtime: PS3 kernel services, system libraries, audio, input and an RSX renderer on Vulkan.
+3. **Run:** the resulting program reads the original, unmodified game files.
 
-Unsupported or unexpected states strictly throw `std::runtime_error`. Unknown instructions, syscalls and
-protocols stop the program explicitly; they are never silently skipped or faked.
+PPU code has no interpreter fallback. SPU code that only appears at run time is interpreted until it reaches translated code.
+Unknown instructions, system calls and states stop the program with an error; they are never skipped or faked.
 
-[Knowledge base](docs/knowledge/INDEX.md) · [current state](docs/knowledge/CURRENT.md) ·
-[architecture](docs/architecture.md) · [progress log](docs/menu-progress.md) ·
-[agent workflow](AGENTS.md)
+More in [architecture](docs/architecture.md).
 
-## Status
+## Development
 
-The first and only target so far is **Ratchet & Clank: A Crack in Time** (BCES00511, version 01.00).
+```bash
+git clone https://github.com/maceeek/AnyPS3.git && cd AnyPS3
+python3 -m venv .venv
+.venv/bin/python -m pip install -e '.[gui,self]'
+```
 
-- The original game boots, plays its videos, reaches the original main menu and loads a saved game into the
-  first level (`great_clock_a`). The menu and the level are rendered by the Vulkan RSX backend.
-- The menu runs at full speed. At native 1280×720, builds 703–706 (2026-10-21) held the 60 Hz VSYNC cap in the level on a
-  Ryzen 9 9900X with an RTX 4070 SUPER: **59.5–59.9 FPS mean** in quiet measurements (main thread ~11 ms and RSX worker
-  ~12 ms of the 16.7 ms frame; ~3–4 ms headroom; an emulated 75 Hz vblank is not held). Walking through heavy views at
-  720p still drops to ~44–46 FPS.
-- At 2× internal resolution (2560×1440, `ANYPS3_RENDER_SCALE=2`) build 1031 walks at **~40 FPS** (2026-10-27). A stable
-  60 FPS at 1440p is the open goal; later CPU work on the development branch is not yet measured in the game.
-- Input works through SDL game controllers, including DualSense (PS5) SIXAXIS motion, rumble and the PS button
-  ([details](docs/manager/DUALSENSE.md)). Navigation with a virtual and a uinput controller is verified; a physical
-  controller has not been verified yet.
-- Audio is produced through SDL (on by default in the GUI, switchable per title). Linux is the only supported host
-  for the game runtime.
-
-Measurements, open blockers and reproduction commands are tracked in the
-[knowledge base](docs/knowledge/CURRENT.md).
-
-## Development requirements
-
-- Linux x86-64, Python 3.11+, GCC with C++17, SDL2, Vulkan and glslang/SPIRV development libraries, a Vulkan driver (a real
-  GPU; Lavapipe for tests).
-- Optional: `cryptography` for the `unself` command (`python3 -m pip install -e .[self]`).
-- **No game data, firmware, keys or system files are included.** To run a game you need your own legally
-  obtained copy of the game, the PS3 system software and the decryption parameters for your copy.
-
-## Try it without game data
+**Try the translator without a game.** The demo is a small PPU program written for this project
+([source](examples/answer42.ppu.s)):
 
 ```bash
 mkdir -p build
 python3 -m anyps3 demo -o build/answer42.elf
-python3 -m anyps3 inspect build/answer42.elf
 python3 -m anyps3 recompile build/answer42.elf -o build/answer42.cpp
 c++ -std=c++17 -O2 build/answer42.cpp -o build/answer42
 ./build/answer42        # prints r3=42
 ```
 
-The demo ELF is a synthetic PPU program written by this project
-([examples/answer42.ppu.s](examples/answer42.ppu.s)), not a game dump. `python3 -m anyps3 --help` lists the other
-commands (`analyze`, `recompile-program`, `sfo`, `unself`, `disc-inventory`, `disc-extract`, `recover-zip`).
-Commands never overwrite existing output files.
-
-## Tests
+**Run the tests.** They need no game files, but a Vulkan driver (a GPU or Lavapipe):
 
 ```bash
 ANYPS3_REQUIRE_VULKAN=1 python3 -m unittest discover -s tests -q
 ```
 
-The suite has several hundred tests (native C++ harnesses, Vulkan through Lavapipe or a real GPU) and does not
-need any game files.
+| Path | Content |
+| --- | --- |
+| `anyps3/` | Translator, runtime and Vulkan renderer |
+| `anyps3_manager/`, `anyps3_gui/` | Command line manager and desktop app |
+| `profiles/` | Per-game data for the translator |
+| `tests/`, `bench/` | Tests and micro-benchmarks |
+| `docs/` | [Knowledge base](docs/knowledge/INDEX.md), [manager guide](docs/manager/README.md), [architecture](docs/architecture.md) |
+
+Contributors and coding agents follow [AGENTS.md](AGENTS.md).
 
 ## Prior art
 
-[AnyPS5](https://github.com/boykopovar/AnyPS5) inspired the way the tool is used. Public PS3 static recompilation
-projects, notably [ps3recomp](https://github.com/sp00nznet/ps3recomp) (MIT), inspired some of the runtime
-techniques. [RPCS3](https://github.com/RPCS3/rpcs3) (GPL-2.0) serves as a behavioural reference and is cited in
-code comments where hardware or firmware behaviour was taken from it. No source files of these projects are
-included.
+[AnyPS5](https://github.com/boykopovar/AnyPS5) inspired how the tool is used, and public PS3 recompilation projects, notably
+[ps3recomp](https://github.com/sp00nznet/ps3recomp) (MIT), inspired some runtime techniques.
+[RPCS3](https://github.com/RPCS3/rpcs3) (GPL-2.0) is a reference for hardware and firmware behaviour and is cited in code comments
+where it was used. No source files of these projects are included.
 
 ## Disclaimer
 

@@ -10,6 +10,7 @@ from .host_fault import CPP as HOST_FAULT_CPP
 from .guest_backing import CPP as GUEST_BACKING_CPP
 from .ppu_memory import CPP as PPU_MEMORY_CPP
 from .frametime import CPP as FRAMETIME_CPP
+from .host_slice import CPP as SLICE_CPP
 from .elf import ElfImage
 from .errors import AnyPS3Error
 
@@ -52,7 +53,7 @@ def memory_loader(image: ElfImage) -> str:
 
 
 # FRAMETIME (guarded) precedes the memory model: the SPUPUT LeaseWait spans in par_memory use anyps3_ft.
-MEMORY_CPP = FRAMETIME_CPP + r'''
+MEMORY_CPP = FRAMETIME_CPP + SLICE_CPP + r'''
 #include <cstdint>
 #include <vector>
 #include <list>
@@ -257,6 +258,10 @@ struct GuestMemory {
         std::function<void(std::uintptr_t,bool)> page_summary;
         void clear_summary(){std::lock_guard<std::recursive_mutex> lock(writer);if(page_summary)for(const auto& item:pages)page_summary(item.first,false);}
         void refresh_summary(){std::lock_guard<std::recursive_mutex> lock(writer);if(page_summary)for(const auto& item:pages)page_summary(item.first,true);}
+        void refresh_summary(const std::vector<std::pair<std::uintptr_t,std::uintptr_t>>& ranges){
+            std::lock_guard<std::recursive_mutex> lock(writer);if(!page_summary)return;
+            for(const auto& range:ranges)for(auto it=pages.lower_bound(range.first);it!=pages.end() && it->first<=range.second;++it)page_summary(it->first,true);
+        }
         inline static std::atomic<std::uint64_t> next_identity{1};
         const std::uint64_t identity=next_identity.fetch_add(1);
         mutable std::uint64_t revision=0;
@@ -535,6 +540,16 @@ struct GuestMemory {
             if(first==last)spans.insert(first,span);
             else{*first=span;spans.erase(first+1,last);}
         }
+        // Union of two canonical sets (ordered, neither overlapping nor touching), canonical again: what merge_span of every b
+        // into a gives, in one pass instead of one search and insertion per span.
+        static std::vector<Span> united(const std::vector<Span>& a,const std::vector<Span>& b){
+            std::vector<Span> out;out.reserve(a.size()+b.size());std::size_t i=0,j=0;
+            while(i<a.size() || j<b.size()){
+                const auto& span=j==b.size() || (i<a.size() && a[i].begin<=b[j].begin)?a[i++]:b[j++];
+                if(!out.empty() && span.begin<=out.back().end)out.back().end=std::max(out.back().end,span.end);else out.push_back(span);
+            }
+            return out;
+        }
         // Difference of two disjoint, ordered interval sets. No per-page map
         // and no sorting on the hot path. Adjacent runs are one syscall.
         template<class F> static void difference(const std::vector<Span>& a,const std::vector<Span>& b,F f){
@@ -577,7 +592,7 @@ struct GuestMemory {
                 installed=true;}
             owner_thread=syscall(SYS_gettid);
             std::vector<Span> next_read;difference(readonly_spans,spans,[&](Span span){next_read.push_back(span);});
-            std::vector<Span> next_all=spans;for(const auto& span:next_read)merge_span(next_all,span);
+            const auto next_all=united(spans,next_read);
             difference(armed,next_all,[&](Span span){protect(span,PROT_READ|PROT_WRITE);});
             difference(armed_readonly,next_all,[&](Span span){protect(span,PROT_READ|PROT_WRITE);});
             difference(next_read,armed_readonly,[&](Span span){protect(span,PROT_READ);});
@@ -726,14 +741,20 @@ struct GuestMemory {
     // of the span ends up to it, so a writer marks the watches overlapping its bytes in O(log n + overlapping spans)
     // instead of testing every watch (raw texture inputs and geometry entries: up to ~1000 watches). The marked set is
     // exactly that of CpuDirtyWatch::overlaps over all watches.
-    struct CpuDirtyList : CpuDirtyWatches {
+    // Lists name watches by address; CpuDirtyRegistry keeps a removed watch until no published or retired list can name it.
+    struct CpuDirtyList {
         struct Span {std::uintptr_t first,last,reach;CpuDirtyWatch* watch;};
-        std::vector<Span> index;
+        std::vector<Span> index;std::uint64_t sequence=0;
         CpuDirtyList()=default;
-        explicit CpuDirtyList(const CpuDirtyWatches& watches):CpuDirtyWatches(watches){
-            for(const auto& watch:*this)for(const auto& span:watch->spans)index.push_back({span.first,span.second,0,watch.get()});
-            std::sort(index.begin(),index.end(),[](const Span& a,const Span& b){return a.first<b.first;});
-            std::uintptr_t reach=0;for(auto& span:index){reach=std::max(reach,span.last);span.reach=reach;}
+        // `from` with the spans of `added` inserted / of `removed` left out: one ordered pass, no sort and no reference counts.
+        CpuDirtyList(const CpuDirtyList& from,CpuDirtyWatch* added,const CpuDirtyWatch* removed):sequence(from.sequence+1){
+            index.reserve(from.index.size()+(added?added->spans.size():0));std::uintptr_t reach=0;
+            auto put=[&](std::uintptr_t first,std::uintptr_t last,CpuDirtyWatch* watch){reach=std::max(reach,last);index.push_back({first,last,reach,watch});};
+            std::size_t n=0;const std::size_t count=added?added->spans.size():0;
+            for(const auto& span:from.index){if(span.watch==removed)continue;
+                for(;n<count && added->spans[n].first<span.first;++n)put(added->spans[n].first,added->spans[n].second,added);
+                put(span.first,span.last,span.watch);}
+            for(;n<count;++n)put(added->spans[n].first,added->spans[n].second,added);
         }
         void mark(const void* pointer,unsigned size)const{
             if(!size)return;
@@ -748,14 +769,16 @@ struct GuestMemory {
         std::shared_ptr<const CpuDirtyList> current;
         std::atomic<const CpuDirtyList*> published;
         std::vector<std::shared_ptr<const CpuDirtyList>> retired;
+        std::vector<std::pair<std::uint64_t,std::shared_ptr<CpuDirtyWatch>>> removed;   // {last list sequence that names it, watch}
         explicit CpuDirtyRegistry(std::shared_ptr<const CpuDirtyList> initial):current(std::move(initial)),published(current.get()){}
     };
     // Inactive address-space copies cannot enable parallel execution (the map
     // snapshot enforces uniqueness); active address spaces are never copied.
     std::shared_ptr<CpuDirtyRegistry> cpu_dirty_registry=std::make_shared<CpuDirtyRegistry>(gpu_dirty_watches);
-    void publish_dirty_registry(){
-        auto next=std::make_shared<const CpuDirtyList>(cpu_dirty_watches);
+    void publish_dirty_registry(CpuDirtyWatch* added,std::shared_ptr<CpuDirtyWatch> removed){
         auto& registry=*cpu_dirty_registry;
+        auto next=std::make_shared<const CpuDirtyList>(*registry.current,added,removed.get());
+        if(removed)registry.removed.push_back({registry.current->sequence,std::move(removed)});
         // Retain the old list BEFORE publication or anything that may throw.
         registry.retired.push_back(registry.current);
         std::atomic_store_explicit(&gpu_dirty_watches,next,std::memory_order_release);
@@ -763,9 +786,14 @@ struct GuestMemory {
         const auto limit=parallel->reader_limit.load(std::memory_order_seq_cst);
         auto it=registry.retired.begin();
         while(it!=registry.retired.end()){
-            bool pinned=false;
+            bool pinned=it->use_count()>1;   // publish_gpu_write holds a copy; none can be made after the store above
             for(unsigned i=0;i<limit;++i)if(parallel->readers[i].dirty_snapshot.load(std::memory_order_seq_cst)==it->get()){pinned=true;break;}
             if(pinned)++it;else it=registry.retired.erase(it);
+        }
+        if(!registry.removed.empty()){
+            std::atomic_thread_fence(std::memory_order_acquire);   // after a holder's last release of a list
+            std::uint64_t oldest=registry.current->sequence;for(const auto& list:registry.retired)oldest=std::min(oldest,list->sequence);
+            registry.removed.erase(std::remove_if(registry.removed.begin(),registry.removed.end(),[&](const auto& entry){return entry.first<oldest;}),registry.removed.end());
         }
     }
     struct CpuDirtyPin {
@@ -792,7 +820,7 @@ struct GuestMemory {
         auto watch=std::make_shared<CpuDirtyWatch>(this,std::move(ranges));
         for(const auto& span:watch->spans)cpu_dirty_filter.watch(reinterpret_cast<const void*>(span.first),span.second-span.first);
         cpu_dirty_watches.push_back(watch);
-        publish_dirty_registry();return watch;
+        publish_dirty_registry(watch.get(),nullptr);return watch;
     }
     std::shared_ptr<CpuDirtyWatch> watch_cpu_dirty(const Range& range){return watch_cpu_dirty(std::vector<Range>{range});}
     void unwatch_cpu_dirty(const std::shared_ptr<CpuDirtyWatch>& watch){
@@ -802,7 +830,7 @@ struct GuestMemory {
         for(const auto& span:watch->spans)cpu_dirty_filter.watch(reinterpret_cast<const void*>(span.first),span.second-span.first,false);
         watch->registered=false;
         cpu_dirty_watches.erase(std::remove(cpu_dirty_watches.begin(),cpu_dirty_watches.end(),watch),cpu_dirty_watches.end());
-        publish_dirty_registry();
+        publish_dirty_registry(nullptr,watch);
     }
     // Called AFTER payload release stores, before leaving byte admission or
     // publishing any following PUT/label. A racing consumer leaves a fresh

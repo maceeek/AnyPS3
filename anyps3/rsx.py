@@ -8,6 +8,17 @@ from .rsx_blit import CPP as BLIT_CPP
 from .rsx_registers import TYPES as REGISTER_TYPES
 
 TYPES = CAPTURE_TYPES + DRAW_TYPES + REGISTER_TYPES + r'''
+#ifdef ANYPS3_VULKAN
+// Out-of-line deleter: NativeRsx stays a complete type in units that only see the declaration of NativeVulkan.
+struct NativeVulkanDelete {
+    NativeVulkanDelete()=default;
+    NativeVulkanDelete(const std::default_delete<NativeVulkan>&){}
+    void operator()(NativeVulkan* renderer)const;
+};
+#ifndef ANYPS3_LIFTED_UNIT
+void NativeVulkanDelete::operator()(NativeVulkan* renderer)const{delete renderer;}
+#endif
+#endif
 struct NativeRsx {
     RsxPerfCapture perf_capture;
     struct Tile {bool bound=false;std::uint32_t location=0,offset=0,size=0,pitch=0,compression=0,base=0,bank=0;std::uint64_t range_word=0,format_word=0;};
@@ -43,7 +54,7 @@ struct NativeRsx {
     RsxDrawState draw;
 #ifdef ANYPS3_VULKAN
     std::shared_ptr<VulkanHostService> host;
-    std::unique_ptr<NativeVulkan> renderer;
+    std::unique_ptr<NativeVulkan,NativeVulkanDelete> renderer;
 #ifdef ANYPS3_RSX_VK
     std::shared_ptr<void> graphics_owner;
     std::function<bool(unsigned)> graphics_clear;
@@ -68,10 +79,13 @@ static bool rsx_graphics_try_conditional(PpuState& s,std::uint64_t address);
 static void rsx_graphics_reset_conditional(PpuState& s);
 static bool rsx_graphics_resolve_conditional(PpuState& s);
 static bool rsx_graphics_conditional_fault(PpuState& s);
-static bool rsx_graphics_flip_async(PpuState&,unsigned,std::uint64_t,std::uint64_t,unsigned,std::uint64_t);
+static bool rsx_graphics_flip_async(PpuState&,unsigned,std::uint64_t,std::uint64_t,unsigned,std::uint64_t,bool=false);
 static void rsx_graphics_flip_prepare(PpuState&);
 static bool rsx_graphics_poll(PpuState&);
 static bool rsx_graphics_defer_label(PpuState&,std::uint64_t,unsigned);
+static bool rsx_graphics_front_label(PpuState&,std::uint64_t);
+static std::uint64_t rsx_graphics_held_poll(PpuState&);   // 0: no held flip; else the steady-clock ns of the next useful poll
+static void rsx_flip_settle(PpuState&);
 static bool rsx_graphics_defer_report(PpuState&,std::uint64_t,unsigned,bool,bool);
 [[maybe_unused]] static bool rsx_graphics_scanout(PpuState& s,unsigned id,std::vector<std::uint8_t>* capture,bool present,unsigned* visual_width=nullptr,unsigned* visual_height=nullptr,bool count_frame=true);
 [[maybe_unused]] static bool rsx_graphics_present_pixels(PpuState& s,unsigned id,const std::vector<std::uint8_t>& rgba);
@@ -86,6 +100,13 @@ static std::function<void()>& rsx_owner_hook(){static thread_local std::function
 [[maybe_unused]] static inline void rsx_owner_poll(){
     if(__builtin_expect(rsx_host_waiters.load(std::memory_order_relaxed)!=0,0)){auto& hook=rsx_owner_hook();if(hook)hook();}
 }
+static bool rsx_switch(const char* name,bool fallback){const char* v=std::getenv(name);if(!v)return fallback;
+    if((*v!='0' && *v!='1') || v[1])throw std::runtime_error(std::string("invalid ")+name);
+    return *v=='1';}
+// ANYPS3_RSX_FLIP_ASYNC (default 1, RSX worker only): a VSYNC flip is held until its vblank while the FIFO goes on.
+[[maybe_unused]] static bool rsx_flip_async_enabled(){static const bool on=rsx_switch("ANYPS3_RSX_FLIP_ASYNC",true);return on;}
+// ANYPS3_RSX_FRONT_LABELS (default 1, RSX worker only): NV406E semaphore releases are written when the FIFO reaches them.
+[[maybe_unused]] static bool rsx_front_labels_enabled(){static const bool on=rsx_switch("ANYPS3_RSX_FRONT_LABELS",true);return on;}
 [[maybe_unused]] static bool rsx_flip_early_enabled(){static const bool on=[]{const char* v=std::getenv("ANYPS3_RSX_FLIP_EARLY");return !v || std::string(v)!="0";}();return on;}
 ''' + CAPTURE_CPP + SURFACE_CPP + DISPLAY_CPP + r'''
 [[maybe_unused]] static void rsx_set_flip_mode(PpuState& s,unsigned head){
@@ -252,10 +273,14 @@ static void rsx_release_semaphore(PpuState& s,std::uint64_t address,std::uint32_
     // The flip/device gates are front-end control (RPCS3 nv47_sync.hpp), and
     // must stay immediately visible to firmware.
     const bool flip_gate=address==std::uint64_t(s.rsx.reports)+0x10 || address==std::uint64_t(s.rsx.device)+0x30;
-    if(!flip_gate){
+    const bool front=!flip_gate && !backend && s.process.rsx_worker.on_owner() && rsx_front_labels_enabled() && rsx_graphics_front_label(s,address);
+    if(!flip_gate && !front){
         if(rsx_graphics_defer_label(s,address,value))return;
         rsx_graphics_flush(s,"semaphore");
     }
+    // The flip label is reset for the next flip only after the held one has written its completion there.
+    if(address==std::uint64_t(s.rsx.reports)+0x10)rsx_flip_settle(s);
+    if(front)anyps3_ft::mark(anyps3_ft::LabelPub,address,value,0,0);
 #endif
     (void)backend;
     auto& gpu=s.rsx;
@@ -317,6 +342,25 @@ static void rsx_wait_vblank(PpuState& s,std::chrono::steady_clock::time_point un
         }else if(!spu_run(s,65536))std::this_thread::sleep_until(std::min(until,std::chrono::steady_clock::now()+std::chrono::microseconds(500)));
     }
 }
+// Blocks the owner until the held flip has been displayed (a second flip, or another user of the flip label). The wait is a flip wait:
+// page requests of other threads are served and completed GPU prefixes are published meanwhile, as in rsx_wait_vblank.
+[[maybe_unused]] static void rsx_flip_settle(PpuState& s){
+#ifdef ANYPS3_RSX_VK
+    if(!rsx_graphics_held_poll(s))return;
+    rsx_graphics_flip_prepare(s);   // work and labels recorded since the held flip do not depend on it
+    ExecutionScope flip_wait(ExecutionPhase::FlipWait);
+    auto& q=*s.process.rsx_worker.queue;
+    for(;;){
+        std::unique_lock<std::mutex> lock(q.mutex);const auto seen=q.generation;lock.unlock();   // before serving: a later post wakes the wait
+        rsx_owner_poll();
+        const auto until=rsx_graphics_held_poll(s);if(!until)return;
+        lock.lock();q.changed.wait_until(lock,std::chrono::steady_clock::time_point(std::chrono::nanoseconds(until)),[&]{return q.closing || q.generation!=seen;});
+        if(q.closing)return;
+    }
+#else
+    (void)s;
+#endif
+}
 static void rsx_flip_display(PpuState& s,unsigned head,std::uint32_t value){
     auto& gpu=s.rsx;auto& m=s.memory;
     if(head>1)throw std::runtime_error("invalid RSX flip head");
@@ -332,7 +376,7 @@ static void rsx_flip_display(PpuState& s,unsigned head,std::uint32_t value){
     const auto flags=(UINT64_C(8)<<head)&m.load(std::uint64_t(gpu.driver)+0x12c0,4);
     const auto event=rsx_event_ticket(s,flags,"RSX flip event cannot be delivered");
     m.range(address,0x18,true);m.range(std::uint64_t(gpu.reports)+0x10,16,true);
-    anyps3_ft::mark(anyps3_ft::FlipReq,id,gpu.flip_modes[head],gpu.vblank_ticks);
+    anyps3_ft::mark(anyps3_ft::FlipReq,id,gpu.flip_modes[head],gpu.vblank_ticks,anyps3_ft::enabled(anyps3_ft::FlipReq)?__atomic_load_n(&s.steps,__ATOMIC_RELAXED):0);
     {   // Diagnostic (ANYPS3_FRAMETIME_FLIPDUMP=N): the FIFO words around the first N flips, to see what the game queues next to a flip.
         static const unsigned dump=[]{const char* v=std::getenv("ANYPS3_FRAMETIME_FLIPDUMP");return v?unsigned(std::strtoul(v,nullptr,10)):0u;}();
         static unsigned dumped=0;
@@ -343,6 +387,16 @@ static void rsx_flip_display(PpuState& s,unsigned head,std::uint32_t value){
                 try{std::fprintf(stderr," %s%08x",i==0?"|":"",unsigned(m.load(rsx_address(gpu,std::uint32_t(at)),4)));}catch(...){std::fprintf(stderr," ????????");}}
             std::fprintf(stderr,"\n");}
     }
+#ifdef ANYPS3_RSX_VK
+    // Whatever this flip's mode (the guest may have changed it, or flips the other head): the held one is shown and reported first.
+    if(!gpu.perf_capture.replay && s.process.rsx_worker.on_owner())rsx_flip_settle(s);
+    if(gpu.flip_modes[head]==2 && gpu.vblank_epoch_ns && !gpu.perf_capture.replay && s.process.rsx_worker.on_owner() && rsx_flip_async_enabled()){
+        if(rsx_graphics_flip_async(s,id,address,std::uint64_t(gpu.reports)+0x10,gpu.event_queue,flags?event.name:0,true)){
+            anyps3_ft::mark(anyps3_ft::FlipAsync,1,1,id);
+            rsx_capture_flip(s);return;
+        }
+    }
+#endif
     if(gpu.flip_modes[head]==2 && gpu.vblank_epoch_ns){
         const auto next=gpu.vblank_ticks+1;
         const auto deadline=gpu.vblank_epoch_ns+rsx_vblank_rate().tick_ns(next);
@@ -386,7 +440,19 @@ static bool rsx_graphics_poll(PpuState& s){
     if(!s.rsx.graphics_session)session->leave_fifo();
     return !session->flights.empty();
 }
-static bool rsx_graphics_flip_async(PpuState& s,unsigned id,std::uint64_t address,std::uint64_t reports,unsigned queue,std::uint64_t event_name){
+static std::uint64_t rsx_graphics_held_poll(PpuState& s){
+    auto* session=static_cast<rsxgraphics::Session*>(s.rsx.graphics_session?s.rsx.graphics_session:s.rsx.graphics_owner.get());
+    if(!session || !session->held || session->failed)return 0;
+    const bool pending=session->held_poll();
+    const auto next=!pending?0:session->held_complete()?session->held_due():session->held_clock()+100000;
+    if(!s.rsx.graphics_session)session->leave_fifo();
+    return next;
+}
+static bool rsx_graphics_front_label(PpuState& s,std::uint64_t address){
+    auto* session=static_cast<rsxgraphics::Session*>(s.rsx.graphics_session?s.rsx.graphics_session:s.rsx.graphics_owner.get());
+    return session && session->front_label(address);
+}
+static bool rsx_graphics_flip_async(PpuState& s,unsigned id,std::uint64_t address,std::uint64_t reports,unsigned queue,std::uint64_t event_name,bool hold){
     anyps3_ft::Span ft_total(anyps3_ft::Mark,0xa0);
     auto* session=static_cast<rsxgraphics::Session*>(s.rsx.graphics_session?s.rsx.graphics_session:s.rsx.graphics_owner.get());
     if(!session || !session->observer_installed || session->previous_observer || id>=s.rsx.display_buffers.size() || s.video.format!=0)return false;
@@ -416,7 +482,7 @@ static bool rsx_graphics_flip_async(PpuState& s,unsigned id,std::uint64_t addres
             if(!session->vk.graphics_space_fits(*session->batch,bytes))return false;}}
     const unsigned head=unsigned((address-(std::uint64_t(s.rsx.driver)+0x10b8))/0x40);
     const auto flags=(UINT64_C(8)<<head)&s.memory.load(std::uint64_t(s.rsx.driver)+0x12c0,4);
-    if(!session->defer_flip(address,reports,id,queue,event_name,flags))return false;
+    if(!session->defer_flip(address,reports,id,queue,event_name,flags,hold))return false;
     try{
         ++session->batch->frames;
         if(capture){
@@ -434,9 +500,11 @@ static bool rsx_graphics_flip_async(PpuState& s,unsigned id,std::uint64_t addres
         if(s.present.enabled){
             if(image->format==VK_FORMAT_R8G8B8A8_SRGB){auto raw=session->vk.graphics_image(*session->batch,VK_FORMAT_R8G8B8A8_UNORM,buffer.width,buffer.height,1);session->vk.graphics_copy(*session->batch,image,raw);image=std::move(raw);}
             anyps3_ft::Span ft_present(anyps3_ft::Mark,0xa2);
-            session->vk.graphics_present(*session->batch,image,buffer.width,buffer.height,s.rsx.vsync,true);++s.present.presented_frames;
+            session->vk.graphics_present(*session->batch,image,buffer.width,buffer.height,s.rsx.vsync,true,hold);++s.present.presented_frames;
         }
         {anyps3_ft::Span ft_submit(anyps3_ft::Mark,0xa3);session->submit_async("flip");}++s.rsx.flips;
+        if(hold){auto& flip=*session->held;flip.completion=session->vk.graphics_submitted();flip.present=s.present.enabled;
+            flip.requested_ns=session->held_clock();flip.tick=rsx_vblank_rate().ticks(flip.requested_ns-s.rsx.vblank_epoch_ns)+1;}
     }catch(...){session->failed=true;throw;}
     if(!s.rsx.graphics_session)session->leave_fifo();
     return true;
@@ -722,6 +790,11 @@ static bool rsx_run_impl(PpuState& s,unsigned budget,bool idle_poll=false){
     std::uint32_t put=0,get=0;bool cursor=false,pending=false;
     struct FifoWindow {std::uint32_t base=0,end=0;bool valid=false,off=false;std::uint32_t words[1024];} window;
     auto publish=[&]{if(pending){window.valid=false;m.store(gpu.dma+0x44,4,get);pending=false;}};
+    // A completion the guest can poll (semaphore release, reference) is written only after GET has left its packet, as on the console,
+    // where the pusher has fetched the packet before the method runs. The game's finish reads GET once when the label appears and then
+    // waits for PUT to equal that value: a GET still on the release packet would never match (boot hang, run 1042n2). GET stays pending,
+    // so an exception in the method publishes the packet's own position again.
+    auto pass_packet=[&](std::uint32_t after){window.valid=false;m.store(gpu.dma+0x44,4,after);pending=true;};
     auto window_fill=[&](std::uint32_t at){
         window.valid=false;
         if(!rsx_fifo_window || window.off || at>=put)return;
@@ -753,6 +826,10 @@ static bool rsx_run_impl(PpuState& s,unsigned budget,bool idle_poll=false){
     for(unsigned step=0;step<budget;++step){
         if(__builtin_expect(rsx_host_waiters.load(std::memory_order_relaxed)!=0,0)){   // = rsx_owner_poll(); the request may change memory
             window.valid=false;fifo_reads.revoke();auto& hook=rsx_owner_hook();if(hook)hook();}
+#ifdef ANYPS3_RSX_VK
+        if((step&63)==63){auto* session=static_cast<rsxgraphics::Session*>(gpu.graphics_session);   // a held flip whose vblank came during the run
+            if(session && session->held && session->held_clock()>=session->held_due()){window.valid=false;fifo_reads.revoke();rsx_graphics_held_poll(s);}}
+#endif
         if(!cursor){window.valid=false;put=static_cast<std::uint32_t>(m.load(gpu.dma+0x40,4));get=static_cast<std::uint32_t>(m.load(gpu.dma+0x44,4));cursor=true;}
         else if(get==put){window.valid=false;put=static_cast<std::uint32_t>(m.load(gpu.dma+0x40,4));}
         if((get|put)&3)throw std::runtime_error("unaligned RSX FIFO position");
@@ -847,6 +924,7 @@ static bool rsx_run_impl(PpuState& s,unsigned budget,bool idle_poll=false){
                     // nested begin, where the catch below publishes this same GET), touches no guest memory and cannot wait, so GET
                     // may lag behind it as behind a state method; the END that follows publishes before the draw executes.
                     if(method_class(reg)==2 && !(reg==0x1808 && value))publish();
+                    if((reg==0x6c || reg==0x1d70 || reg==0x1d74 || reg==0x50) && i+1==count)pass_packet(next+count*4);
                     if(reg!=0x68 && gpu.perf_capture.active)rsx_capture_method(s,reg,value);
                     if(reg==0 && value!=0x31337000)throw std::runtime_error("unsupported RSX channel object");
                     if(reg==0xe000 && value!=0xcafebabe)throw std::runtime_error("unsupported GCM driver object");

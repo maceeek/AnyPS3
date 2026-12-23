@@ -30,8 +30,10 @@ class Lv2FsExtTests(unittest.TestCase):
 '''.replace('ROOT', json.dumps(root))
             source = ('#include <cstdint>\n#include <cinttypes>\n#include <array>\n#include <set>\n'
                       '#include <climits>\n#include <cassert>\n' + MEMORY_CPP + FS_TYPES + EXT_TYPES + r'''
-struct PpuState {std::array<std::uint64_t,32> r{};GuestMemory memory;NativeFilesystem fs;Lv2FsExt fs_ext;};
+struct PpuState {std::array<std::uint64_t,32> r{};GuestMemory memory;NativeFilesystem fs;Lv2FsExt fs_ext;
+ std::uint32_t thread_id=1;std::vector<int> ppu_threads;bool module_loading=false;}; // no scheduler: every operation is inline
 ''' + FS_CPP + EXT_CPP + r'''
+static void ppu_block(PpuState&,unsigned,std::uint64_t){std::abort();}
 template<class F> void fault(F f){bool hit=false;try{f();}catch(const std::runtime_error&){hit=true;}assert(hit);}
 int main(){
  (void)crc32;PpuState s;auto& r=s.r;auto& mem=s.memory;mem.map(0x10000,0x2000,6,nullptr,0);

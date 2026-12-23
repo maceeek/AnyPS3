@@ -202,7 +202,7 @@ static void build(PpuState& s,std::uint64_t seed,std::uint64_t now){
     s.thread_id=1;static_cast<PpuContext&>(s)=s.ppu_threads[0];
 }
 static void mutate(PpuState& s,Rng& r){
-    switch(r.below(14)){
+    switch(r.below(17)){
     case 0:s.kernel.semaphores[r.below(4)].value=r.below(2);break;
     case 1:{auto& q=s.events.queues[r.below(3)];if(r.below(2))q.data.send({1,2,3,4});else q.data.clear();break;}
     case 2:s.kernel.mutexes[r.below(3)].owner=r.below(2)?0:9;break;
@@ -220,6 +220,11 @@ static void mutate(PpuState& s,Rng& r){
         const unsigned priorities[]={0,1,1,2,5};auto& t=s.ppu_threads[r.below(s.ppu_threads.size())];t.priority=priorities[r.below(5)];
         if(t.thread_id==s.thread_id){s.priority=t.priority;}
         break;}
+    // Objects move or disappear while threads wait for them: a remembered position must never stand for another object.
+    case 12:std::rotate(s.kernel.semaphores.begin(),s.kernel.semaphores.begin()+1+r.below(3),s.kernel.semaphores.end());break;
+    case 13:{auto q=s.events.queues[0];s.events.queues[0]=s.events.queues[1+r.below(2)];s.events.queues.erase(s.events.queues.begin()+(s.events.queues[0].id==s.events.queues[1].id?1:2));s.events.queues.push_back(q);break;}
+    case 14:{s.kernel.semaphores.erase(s.kernel.semaphores.begin()+r.below(4));s.kernel.semaphores.push_back({0x96100000u+r.below(1u<<16),r.below(2),4});break;}
+    case 15:std::rotate(s.kernel.mutexes.begin(),s.kernel.mutexes.begin()+1+r.below(2),s.kernel.mutexes.end());break;
     default:break;
     }
 }

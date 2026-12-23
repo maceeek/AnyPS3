@@ -277,7 +277,7 @@ static std::uint64_t rsx_address(const NativeRsx& gpu,std::uint32_t offset); // 
         const auto offset=surface.address(row,col)-surface.base;
         std::array<std::uint8_t,4> out{};surface.mapping.read(offset,out.data(),surface.bpp);
         const auto* p=surface.rgba.data()+(std::size_t(row)*sample_width+col)*4;
-        for(unsigned b=0;b<surface.bpp;++b)out[b]=(out[b]&~surface.bits[b])|(p[b]&surface.bits[b]);
+        for(unsigned b=0;b<std::min(surface.bpp,4u);++b)out[b]=(out[b]&~surface.bits[b])|(p[b]&surface.bits[b]);
         surface.mapping.write(offset,out.data(),surface.bpp);
     }
     ++gpu.rendered_clears;

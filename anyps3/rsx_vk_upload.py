@@ -5,6 +5,7 @@ MEMBERS = r'''
             unsigned format,bool depth,unsigned bpp,unsigned pitch,unsigned samples,
             const std::vector<unsigned>& words,std::shared_ptr<GraphicsBuffer>& word_buffer,const void* bytes,std::uint64_t device_input=UINT64_MAX,bool sync_visual=true){b.sync();
         GraphicsSite site(SiteUnpack);
+        image->native_stale=false;   // every texel is written
         const auto size=words.size()*4,pixels=std::uint64_t(image->width)*image->height*samples;
         const bool stencil=depth && format==2;
         // Bytes per texel of the image (what vkCmdCopyBufferToImage reads). Equal to bpp for whole-word formats; sub-word guest formats

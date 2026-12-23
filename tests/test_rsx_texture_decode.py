@@ -23,7 +23,7 @@ static void fixed_(){
   {0x86,0x1f000000,0,0,0,0xff0000ff,true},
   {0x85,0xff801122,0,0,0,0xff001122,false,true}
  };
- auto device=std::make_unique<NativeVulkan>();
+ std::unique_ptr<NativeVulkan,NativeVulkanDelete> device=std::make_unique<NativeVulkan>();
  for(const auto& test:cases){PpuState s;setup_draw(s,8,8,32,false);texture_fp(s);auto& R=s.rsx.registers;
   R[0x1a04]=0x00010029|((test.format|0x20u)<<8);R[0x1a18]=0x00040004;R[0x1840]=64;R[0x1a14]=(test.signed_?0x20000000u:0u)|0x01010000;
   if(test.alpha)R[0x1a0c]|=4;

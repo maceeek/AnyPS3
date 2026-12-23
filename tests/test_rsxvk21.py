@@ -53,14 +53,14 @@ static void deferred21(){
  // Retained raw writes still fault, retire the cache, and become visible.
  session.leave_fifo();auto* raw=const_cast<volatile unsigned char*>(pointer);raw[0]=0x80;
  session.enter_fifo();assert(image_word(session,session.texture_image(t))==0x8013579b);
- // A replacement in an exactly-full cache is not a 513th member. Fill with
+ // A replacement in an exactly-full cache is not one member more than the limit. Fill with
  // actual GPU buffers, independent ranges and dirty tokens, not dummy entries.
  const auto full_id=session.raw_textures[0].id;
- for(unsigned n=0;n<511;++n){rsxdraw::Texture input;input.valid=true;input.storage_size=4;
+ for(unsigned n=0;n<session.texture_cache_entries-1;++n){rsxdraw::Texture input;input.valid=true;input.storage_size=4;
   input.levels.push_back({1,1,4,s.memory.regions[1].bytes->data()+0x80000+16*n});session.texture_buffer(input);}
- assert(session.raw_textures.size()==512);const auto full_watches=s.memory.cpu_dirty_watches.size(),evictions=session.raw_evictions,full_identity=session.raw_identity;
+ assert(session.raw_textures.size()==session.texture_cache_entries);const auto full_watches=s.memory.cpu_dirty_watches.size(),evictions=session.raw_evictions,full_identity=session.raw_identity;
  session.dirty_surface(overlap);assert(image_word(session,session.texture_image(t))==0x8013579b);
- assert(session.raw_positions.count(full_id)==1 && session.raw_textures.size()==512 && session.raw_identity==full_identity);
+ assert(session.raw_positions.count(full_id)==1 && session.raw_textures.size()==session.texture_cache_entries && session.raw_identity==full_identity);
  assert(s.memory.cpu_dirty_watches.size()==full_watches && session.raw_evictions==evictions);session.clear_raw(nullptr);
  // A sample-grid/layout split with the same physical union changes no watch.
  auto dummy_mapping=std::make_shared<GuestMemory::Range>(s.memory.range(0xc0300000,64,true));
@@ -175,9 +175,9 @@ int main(){try{NativeVulkan probe;if(std::getenv("ANYPS3_REQUIRE_NVIDIA") && pro
 def native_source():
     code=graphics_source().split('int main(int argc,char** argv)')[0].replace('class NativeVulkan {','class NativeVulkan {\npublic:',1)
     code=code.replace('    static void graphics_barrier(', 'public:\n    static void graphics_barrier(',1)
-    marker='materialize_texture(state,t);source=t.levels[0].data;'
+    marker='materialize_texture(state,t,std::move(scratch));source=t.levels[0].data;'
     assert code.count(marker)==1
-    code=code.replace(marker,'materialize_texture(state,t);if(rsxvk21_after_snapshot){auto invoke=rsxvk21_after_snapshot;invoke();}source=t.levels[0].data;',1)
+    code=code.replace(marker,'materialize_texture(state,t,std::move(scratch));if(rsxvk21_after_snapshot){auto invoke=rsxvk21_after_snapshot;invoke();}source=t.levels[0].data;',1)
     marker='const bool fifo_work=s.memory.load(s.rsx.dma+0x40,4)!=s.memory.load(s.rsx.dma+0x44,4);'
     assert code.count(marker)==1
     code=code.replace(marker,marker+'if(rsxvk21_fifo_after_check){auto invoke=rsxvk21_fifo_after_check;invoke();}',1)

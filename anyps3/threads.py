@@ -11,6 +11,7 @@ struct PpuContext {
     // dozens of ~1.3 KB contexts touches one cache line per thread (ppu_schedule).
     std::uint64_t wait_id=0,wait_deadline=0;
     unsigned wait_kind=0;std::uint32_t thread_id=1,priority=1000;
+    mutable std::uint32_t wait_slot=0; // where ppu_schedule last found the awaited object (a hint, checked against wait_id)
     bool returned=false,atexit_running=false,wait_timed_out=false,lwcond_timed_out=false;
     std::uint64_t lr=RETURN_SENTINEL,ctr=0,xer=0;
     std::uint32_t cr=0,pc=0,fpscr=0,vrsave=0,vscr=0;
@@ -123,6 +124,13 @@ struct PpuDeferredScope {
         if(state.ppu_block_pending){state.pc=pc;state.r[3]=argument;}}
     PpuDeferredScope(const PpuDeferredScope&)=delete;
 };
+// The kernel object a blocked context waits for. The scheduler asks for every blocked thread in every pass and a game owns
+// hundreds of semaphores, so the last position is tried first; ids are never reused, so an equal id is the same object.
+template<class Object> static const Object* ppu_wait_object(const std::vector<Object>& objects,const PpuContext& thread){
+    if(thread.wait_slot<objects.size() && objects[thread.wait_slot].id==thread.wait_id)return &objects[thread.wait_slot];
+    for(std::size_t i=0;i<objects.size();++i)if(objects[i].id==thread.wait_id){thread.wait_slot=static_cast<std::uint32_t>(i);return &objects[i];}
+    return nullptr;
+}
 template<class State> static void sysutil_park_service(State& s); // sysutil_transport.py
 [[maybe_unused]] static void ppu_schedule(PpuState& s,bool mandatory=false) {
     // Scheduler predicates use validated scalar memory only. Each nested
@@ -147,9 +155,9 @@ template<class State> static void sysutil_park_service(State& s); // sysutil_tra
         bool ready=false;
         // Kernel object ids are never reused (monotonic counters), so the first match is the object. An event queue is
         // tested through its lock-free event count.
-        if(kind==1){for(const auto& q:s.events.queues)if(q.id==thread.wait_id){ready=q.data.has_events();break;}}
-        else if(kind==2){for(const auto& sem:s.kernel.semaphores)if(sem.id==thread.wait_id){ready=sem.value!=0;break;}}
-        else if(kind==3){for(const auto& mutex:s.kernel.mutexes)if(mutex.id==thread.wait_id){ready=!mutex.owner;break;}}
+        if(kind==1){if(const auto* q=ppu_wait_object(s.events.queues,thread))ready=q->data.has_events();}
+        else if(kind==2){if(const auto* sem=ppu_wait_object(s.kernel.semaphores,thread))ready=sem->value!=0;}
+        else if(kind==3){if(const auto* mutex=ppu_wait_object(s.kernel.mutexes,thread))ready=!mutex->owner;}
         // An expired timed mutex/semaphore wait resumes; the retried call reports ETIMEDOUT
         // unless the object became available (RPCS3 sys_mutex.cpp:247-290, sys_semaphore.cpp:193-221).
         if(!ready && (kind==1 || kind==2 || kind==3 || kind==7 || kind==8) &&
@@ -159,6 +167,7 @@ template<class State> static void sysutil_park_service(State& s); // sysutil_tra
         if(kind==7 && s.mutexes.count(thread.wait_id) && s.memory.load(thread.wait_id,4)==UINT32_MAX)ready=true;
         if(kind==13 && std::none_of(s.ppu_threads.begin(),s.ppu_threads.end(),[&](const auto& other){
             return other.thread_id!=thread.thread_id && other.atexit_running;}))ready=true;
+        if(kind==14)ready=s.fs.io_ready(thread.thread_id,std::uint32_t(thread.wait_id)); // native_fs.py: host disk operation
         if(ready)thread.wait_kind=0;
     }
     // Rotate equal priorities; a smaller number is a higher LV2 priority. One pass in rotation order finds the best
@@ -197,8 +206,9 @@ template<class State> static void sysutil_park_service(State& s); // sysutil_tra
             const bool audio_pending=s.audio.maximum && (s.audio.running || !s.audio.notifications.empty());
             // A PacketRead parked on an open SAVE UI waits for host input (sysutil_park_service polls it every 1 ms).
             const bool ui_pending=!s.settings.vsh_ui.parked.empty();
-            if(earliest!=UINT64_MAX || audio_pending || ui_pending){const auto now=sync_ext_now();
-                const std::uint64_t ceiling=audio_pending?100:1000;
+            const bool io_pending=!s.fs.io.empty(); // completes on a host thread: poll it like audio
+            if(earliest!=UINT64_MAX || audio_pending || ui_pending || io_pending){const auto now=sync_ext_now();
+                const std::uint64_t ceiling=audio_pending || io_pending?100:1000;
                 const auto delay=earliest==UINT64_MAX?ceiling:earliest>now?std::min(earliest-now,ceiling):0;
                 if(delay){ExecutionScope idle(s.execution,ExecutionPhase::Idle);ANYPS3_FT_SPAN(ft_idle,Idle,1,delay);GuestMemory::RawYield yield(s.memory);std::this_thread::sleep_for(std::chrono::microseconds(delay));}
                 continue;}

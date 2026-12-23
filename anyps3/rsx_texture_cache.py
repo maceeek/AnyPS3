@@ -1,10 +1,11 @@
 """Physical page indices and validated lazy texture plans for the graphics session."""
 MEMBERS = r'''
-    // The measured level retains 307 raw images / 297 MiB and 319 plans.
-    // Half a GiB holds this working set on the 12-GiB target without making
-    // the cache unbounded. Metadata keeps its independent 64-MiB budgets.
-    static constexpr unsigned texture_cache_entries=512;
-    static constexpr std::uint64_t raw_cache_limit=UINT64_C(512)*1024*1024;
+    // One view of the measured level retains 307 raw images / 297 MiB and 319 plans, but a walk through it ends in other
+    // views: with 512 entries / 512 MiB every scene change evicted textures of the next one and uploaded them again (60 ms
+    // frames at each respawn). Entries of overwritten guest bytes leave by invalidation, so the bound is only a memory
+    // budget: an eighth of the device-local memory, 512 MiB..1.5 GiB. Metadata keeps its independent 64-MiB budgets.
+    static constexpr unsigned texture_cache_entries=2048;
+    const std::uint64_t raw_cache_limit=std::max(UINT64_C(512)<<20,std::min(UINT64_C(1536)<<20,std::uint64_t(vk.device_local_bytes()/8)));
     // configured: texture after configure_texture_sampling for the sampling words (base+8/0xc/0x10/0x14/0x1c): that function
     // is a pure function of the entry's texture (format) and those five register values (absent reads 0). Stored only after it
     // succeeded, so a hit never skips one of its stops.
@@ -14,10 +15,11 @@ MEMBERS = r'''
     struct PlanKeyHash {std::size_t operator()(const std::array<unsigned,4>& k)const{
         std::uint64_t h=UINT64_C(0xcbf29ce484222325);for(const auto w:k){h^=w;h*=UINT64_C(0x100000001b3);h^=h>>29;}return std::size_t(h);}};
     std::unordered_map<std::array<unsigned,4>,MetadataEntry,PlanKeyHash> texture_plans;
-    // Per unit, the entry of the last lookup: consecutive draws mostly sample the same registers. Element references of an
+    // Direct-mapped by key: the entry of its last lookup, without the bucket and chain walk (three cache misses when a frame
+    // samples hundreds of textures). Element references of an
     // unordered_map survive insertion/rehash; every erase/clear of texture_plans bumps the generation, which drops all memos.
     struct MetadataMemo {std::array<unsigned,4> key{};MetadataEntry* entry=nullptr;std::uint64_t generation=0;};
-    std::array<MetadataMemo,16> metadata_memo{};std::uint64_t texture_plans_generation=1;
+    std::array<MetadataMemo,512> metadata_memo{};std::uint64_t texture_plans_generation=1;
     struct PlanEntry {std::shared_ptr<TexturePlan> plan;std::uint64_t used;};
     std::unordered_map<std::array<unsigned,4>,PlanEntry,PlanKeyHash> layout_plans;
     std::uint64_t layout_plan_bytes=0,layout_clock=0;
@@ -43,8 +45,47 @@ MEMBERS = r'''
         if(same)texture_context_tail([&](std::uint64_t v){if(same && (at>=texture_context.size() || texture_context[at]!=v))same=false;++at;});
         if(!same || at!=texture_context.size()){
             context_scratch.clear();texture_context_words([&](std::uint64_t v){context_scratch.push_back(v);});
-            texture_plans.clear();++texture_plans_generation;layout_plans.clear();target_cache.entries.clear();texture_plan_bytes=layout_plan_bytes=0;texture_context=context_scratch;}
+            retain_plans();target_cache.entries.clear();texture_context=context_scratch;}
         context_validated=true;
+    }
+    // The context changed from texture_context to context_scratch. A plan is a function of its key, the local size, the tiles, the
+    // IO windows its bytes are read through and the maps behind them. It stays if the first two groups are equal, no run lies in
+    // an IO window that changed, and every run still names the same bytes of the same map; any other plan is decoded again.
+    // (Every guest map change used to drop all plans: ~30 ms of decoding in the next frame.)
+    std::uint64_t plans_retained=0,plans_dropped=0;
+    void retain_plans(){
+        ++texture_plans_generation;
+        std::size_t tile_words=0;texture_context_tiles([&](std::uint64_t){++tile_words;});
+        const auto& before=texture_context;const auto& now=context_scratch;
+        bool comparable=before.size()>=context_head_words+tile_words && before[0]==now[0] &&
+            std::equal(now.begin()+context_head_words,now.begin()+context_head_words+tile_words,before.begin()+context_head_words);
+        std::vector<std::uint64_t> windows;
+        if(comparable)for(unsigned i=0;i<256;++i)if(before[1+i]!=now[1+i] || before[257+i]!=now[257+i])windows.push_back(before[1+i]);
+        // Maps sorted by address. Where maps overlap the first one in map order wins, which this lookup cannot tell: keep nothing.
+        std::vector<const GuestMemory::Region*> maps;for(const auto& r:state.maps)if(r.bytes->size())maps.push_back(&r);
+        std::sort(maps.begin(),maps.end(),[](const auto* a,const auto* b){return a->base<b->base;});
+        for(std::size_t i=1;i<maps.size();++i)if(maps[i-1]->base+maps[i-1]->bytes->size()>maps[i]->base)comparable=false;
+        const GuestMemory::Region* last=nullptr;
+        auto keep=[&](const TexturePlan& plan){
+            if(!comparable)return false;
+            for(const auto& run:plan.runs){
+                if(run.address==UINT64_MAX)return false;
+                for(const auto window:windows){if(run.address<window+0x100000 && window<run.address+run.size)return false;}
+                auto inside=[&](const GuestMemory::Region& r){return run.address>=r.base && run.address-r.base<=r.bytes->size() && run.size<=r.bytes->size()-(run.address-r.base);};
+                if(!last || !inside(*last)){
+                    last=nullptr;const auto after=std::upper_bound(maps.begin(),maps.end(),run.address,[](std::uint64_t at,const auto* r){return at<r->base;});
+                    if(after==maps.begin() || !inside(**(after-1)))return false;
+                    last=*(after-1);}
+                if(!(last->flags&4) || last->identity!=run.mapping_id || last->bytes!=run.owner || last->bytes->data()+(run.address-last->base)!=run.data)return false;
+            }
+            return true;
+        };
+        for(auto it=texture_plans.begin();it!=texture_plans.end();){const auto& texture=it->second.texture;
+            if(keep(*texture.plan)){++plans_retained;++it;continue;}
+            texture_plan_bytes-=texture.plan->runs.size()*sizeof(TexturePlan::Run)+texture.levels.size()*sizeof(TextureLevel);it=texture_plans.erase(it);++plans_dropped;}
+        for(auto it=layout_plans.begin();it!=layout_plans.end();){
+            if(keep(*it->second.plan)){++it;continue;}
+            layout_plan_bytes-=it->second.plan->runs.size()*sizeof(TexturePlan::Run);it=layout_plans.erase(it);}
     }
     // The validated texture context as one word sequence, in a fixed order.
     static constexpr std::size_t context_head_words=1+256+256;
@@ -55,8 +96,11 @@ MEMBERS = r'''
         for(auto v:state.rsx.io_flags)f(v);
         texture_context_tail(f);
     }
-    template<class F> void texture_context_tail(F&& f)const{
+    template<class F> void texture_context_tiles(F&& f)const{
         for(const auto& t:state.rsx.tiles)for(std::uint64_t v:{std::uint64_t(t.bound),std::uint64_t(t.location),std::uint64_t(t.offset),std::uint64_t(t.size),std::uint64_t(t.pitch),std::uint64_t(t.compression),std::uint64_t(t.base),std::uint64_t(t.bank),std::uint64_t(t.range_word),std::uint64_t(t.format_word)})f(v);
+    }
+    template<class F> void texture_context_tail(F&& f)const{
+        texture_context_tiles(f);
         for(const auto& r:state.maps)for(std::uint64_t v:{std::uint64_t(r.base),std::uint64_t(r.flags),std::uint64_t(r.identity),std::uint64_t(reinterpret_cast<std::uintptr_t>(r.bytes.get())),std::uint64_t(reinterpret_cast<std::uintptr_t>(r.bytes->data())),std::uint64_t(r.bytes->size())})f(v);
     }
     Texture texture_metadata(unsigned unit,bool context_validated=false){
@@ -64,7 +108,7 @@ MEMBERS = r'''
         if(!context_validated)validate_texture_context();
         const Reg r{state.rsx};const unsigned base=0x1a00+32*unit;
         const std::array<unsigned,4> key{r(base),r(base+4),r(base+0x18),r(0x1840+4*unit)};
-        auto& memo=metadata_memo[unit];
+        auto& memo=metadata_memo[PlanKeyHash{}(key)%metadata_memo.size()];
         MetadataEntry* entry=memo.entry && memo.generation==texture_plans_generation && memo.key==key?memo.entry:nullptr;
         if(entry){++texture_metadata_hits;if(fallback_stats().enabled)++fallback_stats().paths["texture_metadata_hit"];if(host_stats().enabled)++host_stats().texture_plan_hit;}
         else{
@@ -97,6 +141,7 @@ MEMBERS = r'''
         entry->used=++layout_clock;
         const std::array<unsigned,5> sampling{r(base+8),r(base+0xc),r(base+0x10),r(base+0x14),r(base+0x1c)};
         if(!entry->sampled || entry->sampling!=sampling){auto configured=entry->texture;configure_texture_sampling(configured,r,unit);
+            static std::atomic<std::uint64_t> contents{0};configured.content=contents.fetch_add(1,std::memory_order_relaxed)+1;
             entry->configured=std::move(configured);entry->sampling=sampling;entry->sampled=true;}
         auto t=entry->configured;
         const auto format=r(base+4),filter=r(base+0x14);
@@ -117,6 +162,8 @@ MEMBERS = r'''
     static std::size_t sampled_key(const RawTexture& e){return sampled_key(e.key,e.plan?static_cast<const void*>(e.plan.get()):e.origin,e.size,e.origin_size);}
     std::uint64_t raw_identity=0;
     std::uint64_t raw_revision=1;
+    // Moves with every insertion, replacement and removal of a raw_textures entry (not with an invalidation, which keeps it).
+    std::uint64_t raw_membership=1;
     struct WriteProof {std::weak_ptr<Surface::ReadbackPlan> layout;std::uint64_t revision;};
     std::unordered_map<const Surface::ReadbackPlan*,WriteProof> write_proofs;
     struct SurfaceWatch {const void* first;std::uint64_t second;std::shared_ptr<GuestMemory::Range> mapping;};
@@ -181,12 +228,12 @@ MEMBERS = r'''
             auto& old=raw_textures[found->second];entry.id=old.id;raw_bytes-=old.cost;raw_bytes+=entry.cost;
             // A formerly untrusted entry can become protectable after late
             // observe(). Rebuild HostGuard before exposing retained pointers.
-            old=std::move(entry);++raw_revision;++ownership_revision;return;
+            old=std::move(entry);++raw_revision;++raw_membership;++ownership_revision;return;
         }
         raw_bytes+=entry.cost;raw_textures.push_back(std::move(entry));index_raw(raw_textures.back());
     }
     void index_raw(RawTexture& e){
-        ++raw_revision;
+        ++raw_revision;++raw_membership;
         ++ownership_revision;
         e.id=++raw_identity;raw_positions[e.id]=raw_textures.size()-1;
         if(e.image)sampled_entries.emplace(sampled_key(e),e.id);
@@ -195,7 +242,7 @@ MEMBERS = r'''
             for(auto page=first;page<=last;++page){auto& ids=raw_pages[page];if(std::find(ids.begin(),ids.end(),e.id)==ids.end())ids.push_back(e.id);}});
     }
     void erase_raw(std::size_t position,const char* reason){
-        ++raw_revision;
+        ++raw_revision;++raw_membership;
         ++ownership_revision;
         const auto& e=raw_textures[position];raw_bytes-=e.cost;
         if(e.image){const auto range=sampled_entries.equal_range(sampled_key(e));for(auto it=range.first;it!=range.second;++it)if(it->second==e.id){sampled_entries.erase(it);break;}}

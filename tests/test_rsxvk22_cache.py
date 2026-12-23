@@ -12,22 +12,24 @@ MAIN = r'''
 static void cache_budget22(){
  PpuState s;setup_draw(s,8,8,32,false);texture_fp(s);auto& g=s.rsx;auto& r=g.registers;auto& m=s.memory;
  m.regions[1].bytes->resize(80*1024*1024);g.local_size=80*1024*1024;
- // One 64-MiB FP32 source, nine sampler identities with exactly the same
- // nearest single-level result. Pressure is BYTES, well below count512.
+ // One 64-MiB FP32 source, one more sampler identity than the byte budget holds, all with exactly the same
+ // nearest single-level result. Pressure is BYTES, well below the entry count.
  r[0x1a00]=0x800000;r[0x1a04]=0x00010029|(0xbbu<<8);r[0x1a18]=(2048u<<16)|2048;r[0x1840]=2048*16;
  m.store(0xc0800000,4,0x3f800000);m.store(0xc080000c,4,0x3f800000);
  for(unsigned i=0;i<4;++i)for(unsigned c=0;c<2;++c)m.store(0x70002100+i*8+c*4,4,0);
  g.renderer=std::make_unique<NativeVulkan>();auto& vk=*g.renderer;rsxgraphics::Session session(vk,s);g.graphics_session=&session;session.observe();setenv("ANYPS3_RSX_BACKEND","gpu",1);
- for(unsigned i=0;i<9;++i){r[0x1a14]=0x01010000|i;g.draw.primitive=8;g.draw.ranges={{0,4}};rsx_execute_draw(s);session.flush();
+ const std::uint64_t limit=session.raw_cache_limit;assert(limit>=UINT64_C(512)<<20 && limit<=UINT64_C(1536)<<20);
+ const unsigned fits=unsigned(limit>>26),count=fits+1;assert(count<32 && count<session.texture_cache_entries);
+ for(unsigned i=0;i<count;++i){r[0x1a14]=0x01010000|i;g.draw.primitive=8;g.draw.ranges={{0,4}};rsx_execute_draw(s);session.flush();
   if(m.load(0xc0100000,4)!=0xffff0000){auto t=rsxdraw::decode_texture(s,rsxdraw::Reg{g},0);auto c=rsxdraw::texel(t,t.levels[0],0,0);std::fprintf(stderr,"budget i=%u got=%08llx texel=%g,%g,%g,%g first=%08llx UV=%08llx\n",i,(unsigned long long)m.load(0xc0100000,4),c[0],c[1],c[2],c[3],(unsigned long long)m.load(0xc0800000,4),(unsigned long long)m.load(0x70002100,4));throw std::runtime_error("byte-budget exact red oracle");}
-  assert(session.raw_bytes<=UINT64_C(512)*1024*1024 && session.raw_textures.size()<=8);
+  assert(session.raw_bytes<=limit && session.raw_textures.size()<=fits);
   for(const auto& e:session.raw_textures)assert(e.image && e.cost==e.image->memory_bytes && e.cost>=UINT64_C(64)*1024*1024);
  }
- assert(session.raw_evictions>=1 && session.raw_misses==9);
+ assert(session.raw_evictions>=1 && session.raw_misses==count);
  const auto misses=session.raw_misses;g.draw.primitive=8;g.draw.ranges={{0,4}};rsx_execute_draw(s);session.flush();assert(session.raw_misses==misses);
  r[0x1a14]=0x01010000;g.draw.primitive=8;g.draw.ranges={{0,4}};rsx_execute_draw(s);session.flush();assert(session.raw_misses==misses+1 && m.load(0xc0100000,4)==0xffff0000);
  g.graphics_session=nullptr;
- std::puts("PASS real 64MiB FP32 images:512MiB byte eviction below count limit, exact red, hot hit and cold reload");
+ std::puts("PASS real 64MiB FP32 images: byte-budget eviction below count limit, exact red, hot hit and cold reload");
 }
 static void queued_reuse22(){
  PpuState s;setup_draw(s,8,8,32,false);texture_fp(s);auto& g=s.rsx;auto& r=g.registers;auto& m=s.memory;

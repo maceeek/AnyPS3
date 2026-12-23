@@ -12,6 +12,9 @@ TYPES = r'''
 #include <sys/syscall.h>
 #include <linux/fs.h>
 #include <system_error>
+#include <atomic>
+#include <memory>
+#include <thread>
 struct NativeSavedata {
     using Bytes=std::vector<std::uint8_t>;
     struct Packet { Bytes bytes; std::size_t sent=0; };
@@ -26,6 +29,9 @@ struct NativeSavedata {
     Bytes incoming;
     Bytes secure_id;
     std::filesystem::path staging;
+    // A commit in progress on its own host thread. It touches host files only; its reply is queued on the PPU thread once done.
+    struct Commit {std::thread thread;std::atomic<bool> done{false};std::exception_ptr error;~Commit(){if(thread.joinable())thread.join();}};
+    std::shared_ptr<Commit> committing;
     // The runtime's configured local user is 1; 0 means current user.
     // This is separate from existence of any savedata directory.
 };
@@ -409,6 +415,7 @@ static void mode(const NativeSavedata &d, const Document &q) {
     if (q.integer("elmUtilType") != d.mode)
         throw std::runtime_error("SAVE mode changed during session");
 }
+// Staged files stay invisible until commit(), which flushes all of them before the exchange: no flush per file.
 static void write_file(const std::filesystem::path &p, const Bytes &b) {
     const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0)
@@ -424,10 +431,16 @@ static void write_file(const std::filesystem::path &p, const Bytes &b) {
         }
         at += n;
     }
+    if(::close(fd))throw std::system_error(errno,std::generic_category(),"SAVE host write close failed");
+}
+static void flush_path(const std::filesystem::path& p,int flags,const char* what){
+    const int fd=::open(p.c_str(),O_RDONLY|flags);
+    if(fd<0)throw std::system_error(errno,std::generic_category(),what);
     const int sync=::fsync(fd),sync_errno=errno,closed=::close(fd);
-    if(sync || closed)throw std::system_error(sync?sync_errno:errno,std::generic_category(),"SAVE host flush failed");
+    if(sync || closed)throw std::system_error(sync?sync_errno:errno,std::generic_category(),what);
 }
 static void cleanup(NativeSavedata &d) {
+    d.committing.reset();   // joins; the staging directory is the commit's until then
     if(d.owner && d.modules)d.retired_owner=d.owner;
     if (!d.staging.empty())
         std::filesystem::remove_all(d.staging);
@@ -442,29 +455,35 @@ static void cleanup(NativeSavedata &d) {
     d.incoming.clear();
     d.secure_id.clear();d.selected_list=false;
 }
-static void commit(PpuState &s, NativeSavedata &d) {
-    if (d.staging.empty())
-        return;
-    const auto dest = path(s, d.directory);
-    const int stage_fd = ::open(d.staging.c_str(), O_RDONLY | O_DIRECTORY);
-    if (stage_fd < 0)
-        throw std::system_error(errno,std::generic_category(),"SAVE staging directory open failed");
-    const int stage_sync = ::fsync(stage_fd), stage_close = ::close(stage_fd);
-    if (stage_sync || stage_close)
-        throw std::system_error(errno,std::generic_category(),"SAVE staging directory flush failed");
+static void durable_exchange(const std::filesystem::path& staging,const std::filesystem::path& dest) {
+    for(const auto& entry:std::filesystem::directory_iterator(staging))flush_path(entry.path(),O_NOFOLLOW,"SAVE host flush failed");
+    flush_path(staging,O_DIRECTORY,"SAVE staging directory flush failed");
     // Use Linux atomic directory exchange for existing data; never remove the
     // only old copy before the complete replacement is durably written.
     if (std::filesystem::exists(dest)) {
-        if (::syscall(SYS_renameat2, AT_FDCWD, d.staging.c_str(), AT_FDCWD, dest.c_str(), RENAME_EXCHANGE))
+        if (::syscall(SYS_renameat2, AT_FDCWD, staging.c_str(), AT_FDCWD, dest.c_str(), RENAME_EXCHANGE))
             throw std::system_error(errno,std::generic_category(),"SAVE atomic directory exchange failed");
     } else
-        std::filesystem::rename(d.staging, dest);
-    const int fd = ::open(dest.parent_path().c_str(), O_RDONLY | O_DIRECTORY);
-    if (fd < 0)
-        throw std::system_error(errno,std::generic_category(),"SAVE parent directory open failed");
-    const int synced = ::fsync(fd), closed = ::close(fd);
-    if (synced || closed)
-        throw std::system_error(errno,std::generic_category(),"SAVE parent directory flush failed");
+        std::filesystem::rename(staging, dest);
+    flush_path(dest.parent_path(),O_DIRECTORY,"SAVE parent directory flush failed");
+    std::filesystem::remove_all(staging);
+}
+// VSH is a process of its own: only the PPU thread that waits for the reply waits for the disk. Flushing on the PPU host thread
+// stopped every guest thread and, with the memory gate closed, the RSX worker at each autosave.
+static bool commit(PpuState &s, NativeSavedata &d) {
+    if (d.staging.empty())
+        return false;
+    auto job=std::make_shared<NativeSavedata::Commit>();
+    job->thread=std::thread([job=job.get(),staging=d.staging,dest=path(s, d.directory)]{
+        anyps3_slice::compute_thread();
+        try{durable_exchange(staging,dest);}catch(...){job->error=std::current_exception();}
+        job->done.store(true,std::memory_order_release);});
+    d.committing=std::move(job);return true;
+}
+static void finish_abort(PpuState& s,NativeSavedata& d) {
+    savedata_ui_close(s);
+    cleanup(d);
+    result(d, "resAbort");
 }
 static void finish_write(NativeSavedata &d) {
     if (d.incoming.size() != d.file_size)
@@ -509,6 +528,7 @@ static void raw_write(NativeSavedata &d, const Bytes &b, bool end) {
 }
 static void request_impl(PpuState &s, const Bytes &bytes) {
     auto &d = s.settings.savedata;
+    if(d.committing)throw std::runtime_error("SAVE command while a commit is pending");
     if(s.settings.vsh_ui.open && s.settings.vsh_ui.kind!=NativeVshUi::Message && s.settings.vsh_ui.kind!=NativeVshUi::SaveIndicator)
         throw std::runtime_error("SAVE command while interactive response is pending");
     Document q(bytes);
@@ -598,11 +618,9 @@ static void request_impl(PpuState &s, const Bytes &bytes) {
         if (api && be(a, 24)) {
             savedata_ui_error(s,bytes);return;
         }
-        if (!api && cb >= 0 && !d.failed)
-            commit(s, d);
-        savedata_ui_close(s);
-        cleanup(d);
-        result(d, "resAbort");
+        if (!api && cb >= 0 && !d.failed && commit(s, d))
+            return;   // poll_commit replies
+        finish_abort(s,d);
         return;
     }
     if (!d.modules)
@@ -888,6 +906,16 @@ static void request_impl(PpuState &s, const Bytes &bytes) {
 
 static unsigned io_result(const std::system_error& e){
     return e.code().value()==ENOSPC || e.code().value()==EDQUOT?0x80029202u:0x80029201u;
+}
+// Queues the reply of a finished commit; an I/O error leaves the transaction open, as for every other command.
+static void poll_commit(PpuState& s){
+    auto& d=s.settings.savedata;if(!d.committing || !d.committing->done.load(std::memory_order_acquire))return;
+    const auto job=std::move(d.committing);d.committing.reset();job->thread.join();
+    try{if(job->error)std::rethrow_exception(job->error);finish_abort(s,d);}
+    catch(const std::system_error& e){
+        d.failed=true;result(d,"resAbort",io_result(e));
+        std::fprintf(stderr,"SAVE host I/O error: %s\n",e.what());
+    }
 }
 static void request(PpuState& s,const Bytes& bytes){
     try{request_impl(s,bytes);}

@@ -54,12 +54,133 @@ TIMER_SLACK_CPP = r'''
 #endif
 }
 '''
+# The RSX worker allocates and frees upload buffers of up to a few MiB per new texture. By default malloc returns such blocks
+# to the kernel at once, so every upload paid its page faults and TLB shootdowns again. Keep freed memory in the process.
+MALLOC_CPP = r'''
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+[[maybe_unused]] static void anyps3_malloc_policy() {
+#if defined(__GLIBC__)
+    mallopt(M_MMAP_THRESHOLD, 32 << 20); mallopt(M_TRIM_THRESHOLD, 512 << 20);
+#endif
+}
+'''
+# The translated code is hundreds of MiB of text whose hot blocks are spread over thousands of 4 KiB pages, so every guest
+# thread starves on instruction-TLB misses. Move the whole 2 MiB pages of the executable's text into anonymous transparent
+# huge pages at the same addresses, before any other thread exists. ANYPS3_TEXT_HUGEPAGES=0 keeps the file mapping; a kernel
+# that refuses leaves the text where it is, with a message.
+TEXT_HUGEPAGES_CPP = r'''
+#if defined(__linux__)
+#include <link.h>
+#include <sys/mman.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cerrno>
+#endif
+[[maybe_unused]] static void anyps3_text_hugepages() {
+#if defined(__linux__) && defined(MADV_HUGEPAGE) && defined(MREMAP_FIXED)
+    if (const char* v = std::getenv("ANYPS3_TEXT_HUGEPAGES")) {
+        if (!std::strcmp(v, "0")) return;
+        if (std::strcmp(v, "1")) { std::fprintf(stderr, "invalid ANYPS3_TEXT_HUGEPAGES: expected 0 or 1\n"); std::exit(2); } }
+    struct Text { std::uintptr_t begin, end; } text{};
+    dl_iterate_phdr([](dl_phdr_info* info, std::size_t, void* out) {
+        for (int i = 0; i < info->dlpi_phnum; ++i) { const auto& p = info->dlpi_phdr[i];
+            if (p.p_type == PT_LOAD && (p.p_flags & PF_X))
+                *static_cast<Text*>(out) = {std::uintptr_t(info->dlpi_addr + p.p_vaddr), std::uintptr_t(info->dlpi_addr + p.p_vaddr + p.p_filesz)}; }
+        return 1;  // the first object is the executable
+    }, &text);
+    constexpr std::uintptr_t huge = std::uintptr_t(2) << 20;
+    const std::uintptr_t begin = (text.begin + huge - 1) & ~(huge - 1), end = text.end & ~(huge - 1);
+    if (begin >= end) return;
+    const std::size_t bytes = end - begin;
+    void* const reserved = mmap(nullptr, bytes + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (reserved == MAP_FAILED) {
+        std::fprintf(stderr, "ANYPS3_TEXT_HUGEPAGES: mmap failed: %s; the text keeps its small pages\n", std::strerror(errno)); return; }
+    const std::uintptr_t low = std::uintptr_t(reserved), copy = (low + huge - 1) & ~(huge - 1);
+    if (copy > low) munmap(reserved, copy - low);
+    if (const std::size_t tail = low + huge - copy) munmap(reinterpret_cast<void*>(copy + bytes), tail);
+    void* const source = reinterpret_cast<void*>(copy); void* const target = reinterpret_cast<void*>(begin);
+    const char* step = "madvise";
+    if (!madvise(source, bytes, MADV_HUGEPAGE)) {
+        std::memcpy(source, target, bytes);
+        step = "mprotect";
+        if (!mprotect(source, bytes, PROT_READ | PROT_EXEC)) {
+            step = "mremap";
+            // Atomic for this thread: the system call returns to the same bytes at the same address.
+            if (mremap(source, bytes, bytes, MREMAP_MAYMOVE | MREMAP_FIXED, target) == target) return;
+        }
+    }
+    const int error = errno;
+    std::fprintf(stderr, "ANYPS3_TEXT_HUGEPAGES: %s failed: %s; the text keeps its small pages\n", step, std::strerror(error));
+    munmap(source, bytes);
+#endif
+}
+'''
+# A game keeps about eight threads busy (guest main, RSX worker, draw recorder, SPU lanes). Linux often stacks them on the two
+# hardware threads of one core while other cores idle; each then loses 10-30 % of its speed. With enough physical cores the
+# process uses one hardware thread per core. ANYPS3_ONE_THREAD_PER_CORE=0 keeps the inherited CPU set.
+CORE_POLICY_CPP = r'''
+#if defined(__linux__)
+#include <sched.h>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#endif
+[[maybe_unused]] static void anyps3_core_policy(const char* root = "/sys/devices/system/cpu", int minimum = 8) {
+#if defined(__linux__)
+    if (const char* v = std::getenv("ANYPS3_ONE_THREAD_PER_CORE")) {
+        if (!std::strcmp(v, "0")) return;
+        if (std::strcmp(v, "1")) { std::fprintf(stderr, "invalid ANYPS3_ONE_THREAD_PER_CORE: expected 0 or 1\n"); std::exit(2); } }
+    cpu_set_t allowed, chosen, covered; CPU_ZERO(&allowed); CPU_ZERO(&chosen); CPU_ZERO(&covered);
+    if (sched_getaffinity(0, sizeof allowed, &allowed)) return;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &allowed) || CPU_ISSET(cpu, &covered)) continue;
+        // thread_siblings_list: "0,12" or "0-1", ascending, this CPU included. Unknown topology changes nothing.
+        std::FILE* file = std::fopen((std::string(root) + "/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list").c_str(), "r");
+        if (!file) return;
+        char text[256]{}; const bool read = std::fgets(text, sizeof text, file); std::fclose(file);
+        if (!read) return;
+        for (const char* p = text; *p && *p != '\n';) {
+            char* end = nullptr; const long first = std::strtol(p, &end, 10); long last = first;
+            if (end == p) return;
+            if (*end == '-') { p = end + 1; last = std::strtol(p, &end, 10); if (end == p) return; }
+            if (first < 0 || last < first || last >= CPU_SETSIZE) return;
+            for (long i = first; i <= last; ++i) CPU_SET(int(i), &covered);
+            if (*end && *end != ',' && *end != '\n') return;
+            p = *end == ',' ? end + 1 : end;
+        }
+        if (!CPU_ISSET(cpu, &covered)) return;
+        CPU_SET(cpu, &chosen);
+    }
+    if (CPU_COUNT(&chosen) < minimum || CPU_EQUAL(&chosen, &allowed)) return;
+    if (sched_setaffinity(0, sizeof chosen, &chosen))
+        std::fprintf(stderr, "ANYPS3_ONE_THREAD_PER_CORE: sched_setaffinity failed: %s; the CPU set is unchanged\n", std::strerror(errno));
+#else
+    (void)root; (void)minimum;
+#endif
+}
+'''
+PPU_SLICES_CPP = r'''struct PpuSlices {
+    unsigned slice=read("ANYPS3_PPU_SLICE",13),quantum=read("ANYPS3_PPU_QUANTUM",16);   // binary logarithms
+    PpuSlices(){if(quantum<slice)throw std::runtime_error("ANYPS3_PPU_QUANTUM is smaller than ANYPS3_PPU_SLICE");}
+    static unsigned read(const char* name,unsigned standard){
+        const char* v=std::getenv(name);if(!v)return standard;
+        for(unsigned i=8;i<=16;++i)if(std::to_string(1u<<i)==v)return i;
+        throw std::runtime_error(std::string("invalid ")+name+" (a power of two, 256..65536)");
+    }
+};'''
 # PPUFAST M3: GPR/FPR/CR fields/LR/CTR/XER in page-function locals.
 PPU_REGISTER_LOCALS = True
 from .spu import generate_parts as generate_spu
 from .floating import FLOAT_CPP
 from .ppu_emit import PageEmitter, EmitOptions, HELPERS_CPP as PPU_EMIT_HELPERS, step_slow_cpp
 from .vector import CPP as VECTOR_CPP
+from .ppu_compact import CPP as PPU_COMPACT_CPP
 from .jump_tables import BCTR, detect as detect_jump_table
 from .modules import module_lookup, module_available, resident_startup, MODULE_RETURN, validate_catalog, module_runtime, exported_bindings
 
@@ -77,6 +198,7 @@ class Program:
     native_modules: tuple[dict, ...] = ()
     spu_images: tuple[ElfImage, ...] = ()
     spu_overlays: tuple[tuple[tuple[int,bytes],...],...] = ()
+    spu_entry_digests: frozenset = frozenset()   # learned entry points (spu_entries.py)
     jump_tables: tuple[dict, ...] = ()
 
     def block_entries(self) -> set[int]:
@@ -142,7 +264,7 @@ class Program:
                  "program.cpp": "\n".join(['#include "anyps3.hpp"', p["spu_helpers"], p["runtime"],
                                             *p["operations"], p["entry"]])}
         unit_prefix = ['// Shared static helpers unused by this unit are expected here.',
-                       '#pragma GCC diagnostic ignored "-Wunused-function"', '#include "anyps3.hpp"']
+                       '#pragma GCC diagnostic ignored "-Wunused-function"', '#define ANYPS3_LIFTED_UNIT 1', '#include "anyps3.hpp"']
         def distribute(prefix, items, extra):
             total = sum(len(text) for _, text in items)
             if not total:
@@ -161,14 +283,14 @@ class Program:
         if not 1 <= max_steps <= 1_000_000_000_000:
             raise AnyPS3Error("Runtime step limit must be between 1 and 1000000000000.")
         if self.process_entry:
-            spu_core, spu_functions, spu_dispatch = generate_spu(self.spu_images, self.spu_overlays)
+            spu_core, spu_functions, spu_dispatch = generate_spu(self.spu_images, self.spu_overlays, self.spu_entry_digests)
         else:
             spu_core, spu_functions, spu_dispatch = "", [], ""
         lines = ["// AnyPS3 AOT diagnostic program. No PPU/SPU instruction decoding occurs at runtime.",
                  "#include <cstdint>", "#include <sys/prctl.h>", "#include <cerrno>", "#include <cstring>", "#include <cstdio>", "#include <cinttypes>", "#include <set>", "#include <chrono>", "#include <optional>", "#include <atomic>", "#include <array>", "#include <thread>", SAMPLE_PROFILE_TYPES, MEMORY_CPP,
                  memory_loader(self.image), "constexpr std::uint32_t RETURN_SENTINEL = 0xfffffffc;",
                  MMAPPER_TYPES, SYNC_TYPES, EVENT_TYPES, SYSUTIL_TYPES, FS_TYPES, PAD_TYPES, HID_TYPES, AUDIO_TYPES, PRESENT_TYPES, EXECUTION_TYPES, instrument_gpu_waits(VULKAN_CPP), RSX_TYPES, SPU_TYPES, THREAD_TYPES, FS_EXT_TYPES, SYNC_EXT_TYPES, SPU_EXT_TYPES, RSX_NET_EXT_TYPES,
-                 WORKER_TYPES, EXECUTION_STATE_CPP, "bool spu_owner_call(PpuState&,NativeSpu::Thread&,const std::function<void()>&);", FLOW_CPP, FLOAT_CPP, VECTOR_CPP, FS_CPP]
+                 WORKER_TYPES, EXECUTION_STATE_CPP, "bool spu_owner_call(PpuState&,NativeSpu::Thread&,const std::function<void()>&);", FLOW_CPP, FLOAT_CPP, VECTOR_CPP, PPU_COMPACT_CPP, FS_CPP]
         spu_helpers = (TLS_CPP + MMAPPER_CPP + spu_core) if self.process_entry else ""
         runtime = "\n".join([(FRAMETIME_CPP + WORKER_CPP + compose_execution(EXECUTION_CPP) + adapt_engines(spu_dispatch + RSX_CPP.replace("m.regions.erase(it);","m.regions.erase(it);m.mapping_changed();")) + RSX_GAME_CPP + THREAD_CPP + SYSUTIL_CPP + SYNC_CPP + EVENT_CPP + SPU_CPP + PAD_CPP + adapt_engines(AUDIO_CPP.replace("m.regions.erase(it);","m.regions.erase(it);m.mapping_changed();")) + SERVICES_CPP + module_lookup(self.native_modules)) if self.process_entry else "",
                               module_runtime(self.image,self.native_modules) if self.native_modules else ""])
@@ -304,6 +426,7 @@ class Program:
                           "    return !w.enabled || state.steps/1024!=before/1024 || (w.queue && w.queue->coordinator_pending.load(std::memory_order_acquire)) ||",
                           "        state.memory.parallel->coherence_pending.load(std::memory_order_acquire);",
                           "}"])
+        lines.append(PPU_SLICES_CPP)
         lines.extend(["void anyps3_entry(PpuState& state, bool trace) {",
                       "    state.ppu_trace=trace;",
                       "" if trace else '    if(trace)throw std::runtime_error("PPU trace requires a trace build (Program.cpp(trace=True))");',
@@ -318,8 +441,12 @@ class Program:
                       # ANYPS3_PPU_RET_DEPTH=0..64 (default 64): host-call frames per dispatch; 0 = tail calls only (A/B).
                       '    static const std::uint32_t ppu_ret_limit=[]{const char* v=std::getenv("ANYPS3_PPU_RET_DEPTH");if(!v)return 64u;char* end=nullptr;const auto n=std::strtoul(v,&end,10);',
                       '        if(end==v || *end || n>64){throw std::runtime_error("invalid ANYPS3_PPU_RET_DEPTH (0..64)");}return static_cast<unsigned>(n);}(); state.ppu_ret_limit=ppu_ret_limit;',
+                      # ANYPS3_PPU_SLICE: guest instructions per dispatch while SPU and RSX have their own threads (without them
+                      # the slice also paces those engines and stays 256). ANYPS3_PPU_QUANTUM: instructions before the
+                      # scheduler alternates the two best ready threads. Powers of two, 256..65536.
+                      "    static const PpuSlices ppu_slices;" if self.process_entry else "",
                       "    auto& r = state.r; (void)r; for (;;) {",
-                      "    state.ppu_slice_end=(state.steps/256+1)*256;" if self.process_entry else "    state.ppu_slice_end=UINT64_MAX;",
+                      "    const unsigned slice=state.process.spu_worker.enabled && state.process.rsx_worker.enabled?ppu_slices.slice:8; state.ppu_slice_end=((state.steps>>slice)+1)<<slice;" if self.process_entry else "    state.ppu_slice_end=UINT64_MAX;",
                       f'    if (state.steps >= UINT64_C({max_steps})) throw std::runtime_error("execution step limit reached");',
                       # Block heads exit at ppu_head_end (ppu_emit.py). Below K=head_bound() no block crosses the
                       # budget: the slice end bounded by K. From K on one block per dispatch: the head at state.pc
@@ -331,9 +458,10 @@ class Program:
                       f'if(state.steps+(state.ppu_head_exit>>32)>UINT64_C({max_steps}))throw std::runtime_error("execution step limit reached");'
                       "state.ppu_head_end=state.steps+1;}else state.ppu_head_end=0;",
                       "    const auto before=state.steps; state.memory.inline_enter_dispatch(); state.ppu_ret_depth=ppu_ret_base; try { ExecutionPpuPage ppu_perf_page(state.execution,state.thread_id,state.steps); { anyps3_dispatch_page(state);" if self.process_entry else "    state.memory.inline_enter_dispatch(); state.ppu_ret_depth=ppu_ret_base; { anyps3_dispatch_page(state);"])
-        ending = "    } } catch (const PpuBlocked&) { state.memory.inline_suspend(); ppu_schedule(state,true); continue; } if(state.steps/256!=before/256 || state.ppu_block_pending || state.reschedule || state.returned)state.memory.inline_suspend(); if(state.ppu_block_pending){state.ppu_block_pending=false;ppu_schedule(state,true);continue;} if(state.steps/256!=before/256){spu_run(state,1024);if(anyps3_rsx_poll_due(state,before))rsx_run(state,1024);if(state.steps/4096!=before/4096)audio_run(state);if(state.steps/65536!=before/65536)anyps3_perf_report(state);if(anyps3_dump_requested.load(std::memory_order_relaxed) && anyps3_dump_requested.exchange(false))anyps3_dump_threads(state);} if(state.reschedule || (!state.module_loading && state.ppu_threads.size()>1 && state.steps/4096!=before/4096)) ppu_schedule(state); if(state.returned) { if(state.thread_id!=1) throw std::runtime_error(\"PPU thread returned without thread-exit service\"); worker_session.finish();return; } } }" if self.process_entry else "    } if (state.returned) return; } }"
-        lines.extend([ending, TIMER_SLACK_CPP, "int main(int argc, char** argv) {",
-                      "    anyps3_timer_slack();",
+        ending = "    } } catch (const PpuBlocked&) { state.memory.inline_suspend(); ppu_schedule(state,true); continue; } if(state.steps>>slice!=before>>slice || state.ppu_block_pending || state.reschedule || state.returned)state.memory.inline_suspend(); if(state.ppu_block_pending){state.ppu_block_pending=false;ppu_schedule(state,true);continue;} if(state.steps>>slice!=before>>slice){spu_run(state,1024);if(anyps3_rsx_poll_due(state,before))rsx_run(state,1024);if(state.steps/4096!=before/4096)audio_run(state);if(state.steps/65536!=before/65536)anyps3_perf_report(state);if(anyps3_dump_requested.load(std::memory_order_relaxed) && anyps3_dump_requested.exchange(false))anyps3_dump_threads(state);} if(state.reschedule || (!state.module_loading && state.ppu_threads.size()>1 && state.steps>>ppu_slices.quantum!=before>>ppu_slices.quantum)) ppu_schedule(state); if(state.returned) { if(state.thread_id!=1) throw std::runtime_error(\"PPU thread returned without thread-exit service\"); worker_session.finish();return; } } }" if self.process_entry else "    } if (state.returned) return; } }"
+        lines.extend([ending, TIMER_SLACK_CPP, MALLOC_CPP, TEXT_HUGEPAGES_CPP, CORE_POLICY_CPP, "int main(int argc, char** argv) {",
+                      "    anyps3_timer_slack(); anyps3_malloc_policy(); anyps3_text_hugepages(); anyps3_core_policy();",
+                      '    try { anyps3_slice::check_settings(); } catch (const std::exception& e) { std::fprintf(stderr, "%s\\n", e.what()); return 2; }',
                       '    if (argc < 2 || argc > 3) { std::fprintf(stderr, "Usage: program SOURCE.elf [--trace]\\n"); return 2; }',
                       '    const bool trace = argc == 3 && std::string(argv[2]) == "--trace";',
                       '    if (argc == 3 && !trace) { std::fprintf(stderr, "Unknown option\\n"); return 2; }',

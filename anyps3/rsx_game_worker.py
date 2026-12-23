@@ -105,7 +105,7 @@ static void rsx_worker_release(PpuState& s){
 #ifdef ANYPS3_RSX_VK
     auto& g=s.rsx;
     if(g.graphics_owner){auto& session=*static_cast<rsxgraphics::Session*>(g.graphics_owner.get());
-        session.enter_fifo();session.flush(true,nullptr,0,"map_barrier");session.clear_surfaces();session.clear_raw("map_barrier");
+        session.enter_fifo();session.flush(true,nullptr,0,"map_barrier");session.held_poll(true);session.clear_surfaces();session.clear_raw("map_barrier");
         g.graphics_session=nullptr;g.graphics_clear={};g.graphics_owner.reset();
         rsx_capture_writer_join();}
 #else
@@ -217,6 +217,7 @@ static void rsx_worker_start(PpuState& s){
         {static const bool drain=[]{const char* v=std::getenv("ANYPS3_RSX_HOST_DRAIN");return !v || std::string(v)!="0";}();
             auto& hook=rsx_owner_hook();if(drain && !hook)hook=[&w,f]{rsx_owner_drain(w,f);};}
         anyps3_ft::Span ft_run(anyps3_ft::FifoRun,f->rsx.draw.draws,0,0,anyps3_ft::enabled(anyps3_ft::FifoRun)?anyps3_ft::now()-anyps3_ft::last_post_ns.load(std::memory_order_relaxed):0);
+        anyps3_ft::UsageSpan ft_usage(0x100,2000000);
         w.progress.store(rsx_run_inline(*f,budget),std::memory_order_release);rsx_worker_publish(*f);
         ft_run.a=f->rsx.draw.draws-ft_run.a;ft_run.c=f->rsx.flips;
     };
@@ -229,7 +230,8 @@ static void rsx_worker_start(PpuState& s){
         (void)rsx_tick_vblank(*f,std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
 #ifdef ANYPS3_RSX_VK
         if(f->rsx.graphics_owner){auto& session=*static_cast<rsxgraphics::Session*>(f->rsx.graphics_owner.get());
-            if(!session.flights.empty()){session.retire(false);session.leave_fifo();}}
+            if(session.held){session.retire(false);session.held_poll();session.leave_fifo();}
+            else if(!session.flights.empty()){session.retire(false);session.leave_fifo();}}
 #endif
         rsx_worker_publish(*f);
     };
@@ -265,6 +267,11 @@ static void rsx_worker_start(PpuState& s){
         const auto elapsed=std::uint64_t(now)-f->rsx.vblank_epoch_ns;
         const auto& rate=rsx_vblank_rate();const auto ticks=rate.ticks(elapsed);
         const auto next=std::max(f->rsx.vblank_ticks,ticks)+1;
+#ifdef ANYPS3_RSX_VK
+        // A held flip whose vblank is already due (it was completed since) is displayed at once.
+        if(f->rsx.graphics_owner){const auto& session=*static_cast<rsxgraphics::Session*>(f->rsx.graphics_owner.get());
+            if(session.held_complete())due=std::min(due,std::chrono::steady_clock::time_point(std::chrono::nanoseconds(session.held_due())));}
+#endif
         return std::min(due,std::chrono::steady_clock::time_point(std::chrono::nanoseconds(f->rsx.vblank_epoch_ns+rate.tick_ns(next))));
     };
     q.idle_teardown=[&w,f]{try{rsx_worker_release(*f);}catch(...){

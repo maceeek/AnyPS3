@@ -116,6 +116,11 @@ CASES = {
  s.atexit_callback=0;s.at_exit_callback=0x24000;
  must_fault([&]{anyps3_op_10008(s);},"atexit callbacks");
 ''',
+    'process_exit_stops_on_a_failed_save': r'''
+ auto save=std::make_shared<NativeSavedata::Commit>();
+ save->thread=std::thread([job=save.get()]{job->error=std::make_exception_ptr(std::runtime_error("disk full"));job->done=true;});
+ s.settings.savedata.committing=std::move(save);must_fault([&]{anyps3_op_10008(s);},"disk full");
+''',
 }
 
 
@@ -141,6 +146,9 @@ class GuestMiscTests(unittest.TestCase):
             if i == 4:
                 source += 's.thread_id=2;s.ppu_threads.push_back(PpuContext{});'
             source += 'anyps3_op_10008(s);assert(false);break;\n'
+        source += ('case 105:{auto save=std::make_shared<NativeSavedata::Commit>();save->thread=std::thread([job=save.get()]{'
+                   'std::this_thread::sleep_for(std::chrono::milliseconds(200));std::fprintf(stderr,"save complete\\n");job->done=true;});'
+                   's.settings.savedata.committing=std::move(save);r[3]=9;anyps3_op_10008(s);assert(false);break;}\n')
         source += 'default:assert(false);\n}\n}\n'
         (cls.path / 'test.cpp').write_text(source)
         build = subprocess.run(['c++', '-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror',
@@ -169,6 +177,11 @@ class GuestMiscTests(unittest.TestCase):
                 self.assertEqual(run.returncode, status & 255, run.stderr.decode(errors='replace'))
                 self.assertIn(f'native process exit status={status}\n'.encode(), run.stderr)
                 self.assertEqual(run.stdout, b'')
+
+    def test_process_exit_finishes_a_save_in_progress(self):
+        run = subprocess.run([str(self.path / 'test'), '105'], capture_output=True, timeout=5)
+        self.assertEqual(run.returncode, 9, run.stderr.decode(errors='replace'))
+        self.assertLess(run.stderr.index(b'save complete'), run.stderr.index(b'native process exit status=9'))
 
     def test_registration_split_emission_and_nid_hashes(self):
         suffix = bytes.fromhex('6759659904250490566427499489741a')

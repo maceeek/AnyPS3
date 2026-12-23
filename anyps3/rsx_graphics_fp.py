@@ -8,10 +8,20 @@ static std::string fp_read(unsigned index,bool half){
     if(!half)return "R"+std::to_string(index);
     return "H"+std::to_string(index);
 }
+// rd(q[<lane>],<n>u,<half>) of the lanes "l", "0" and "output_lane" becomes the register's local. One pass over the text: a search
+// per register, lane and width for every instruction took 9-13 ms for a new shader, inside the frame that first draws with it.
 static void scalar_registers(std::string& text){
-    for(unsigned n=0;n<96;++n)for(const auto* lane:{"l","0","output_lane"}){
-        replace_all(text,"rd(q["+std::string(lane)+"],"+rsxvk::u(n)+",true)",fp_read(n,true));
-        if(n<48)replace_all(text,"rd(q["+std::string(lane)+"],"+rsxvk::u(n)+",false)",fp_read(n,false));}
+    static constexpr std::string_view head="rd(q[";std::string out;out.reserve(text.size());std::size_t copied=0;
+    for(std::size_t at=0;(at=text.find(head,at))!=std::string::npos;){
+        const std::string_view rest=std::string_view(text).substr(at+head.size());std::size_t n=0;
+        for(const std::string_view lane:{"l],","0],","output_lane],"})if(rest.substr(0,lane.size())==lane){n=lane.size();break;}
+        unsigned index=0,digits=0;
+        if(n)while(digits<2 && n<rest.size() && rest[n]>='0' && rest[n]<='9'){index=index*10+unsigned(rest[n]-'0');++n;++digits;}
+        const bool half=rest.substr(n,7)=="u,true)",full=rest.substr(n,8)=="u,false)";
+        if(!digits || (digits==2 && rest[n-2]=='0') || !(half?index<96:full && index<48)){at+=head.size();continue;}
+        out.append(text,copied,at-copied);out+=fp_read(index,half);at+=head.size()+n+(half?7:8);copied=at;
+    }
+    if(copied){out.append(text,copied,std::string::npos);text.swap(out);}
     replace_all(text,"q[l]","q[0]");
 }
 static std::string scalar_locals(){

@@ -377,7 +377,7 @@ Initial groups and keys (defaults in brackets are this PC's current practice, fo
 |---|---|
 | **General** | library path; `user.name` (written to `localusername`) [`User`]; key file paths; firmware |
 | **Build** | jobs [12]; translate memory max [12G]; compile memory max [24G]; compile CPU set [all; this PC 6-11,18-23]; keep intermediates [off]; object cache size limit |
-| **Performance (launch)** | game memory max [24G]; swap max [0]; game CPU set [all; this PC 0-5,12-17]; RSX worker [on]; SPU threads [on]; `ANYPS3_RSX_THREADS`; `ANYPS3_RSX_MEMORY_CACHE_MB`; timer slack (`ANYPS3_TIMER_SLACK_NS`); present mode; FPS overlay or log [on] |
+| **Performance (launch)** | game memory max [24G]; swap max [0]; game CPU set [all]; RSX worker [on]; SPU threads [on]; `ANYPS3_RSX_THREADS`; `ANYPS3_RSX_MEMORY_CACHE_MB`; timer slack (`ANYPS3_TIMER_SLACK_NS`); present mode; FPS overlay or log [on] |
 | **Experimental** | switches from current performance branches when present in the build: `ANYPS3_RSX_HOST_DRAIN`, `ANYPS3_RSX_FLIP_EARLY`, `ANYPS3_RSX_RECORDER` (asynchronous recorder: **off**, known teal-frame issue) |
 | **Video** | window mode and size (after the 6.3 runtime follow-up) |
 | **Audio** | Enable game audio (`audio.enabled`) [on], editable globally, per title and per launch |

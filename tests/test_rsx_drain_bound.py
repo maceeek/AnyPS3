@@ -158,7 +158,9 @@ static bool guarded_read(bool drain_on){
  const auto get_after=s.memory.load(0x70008044,4);
  const unsigned k=uniform_clear(pixels),k_before=clears_done(get_before),k_after=clears_done(get_after);
  if(!k)throw std::runtime_error("guarded read returned a surface that is not one clear colour");
- if(k<k_before || k>k_after)throw std::runtime_error("guarded read returned clear "+std::to_string(k)+" outside the bracket ["+std::to_string(k_before)+","+std::to_string(k_after)+"]");
+ // GET is published after a method has run, and a read is served between two methods: the clear in flight may be visible while GET
+ // still names the one before it (3 % of the runs under full load, at 074dc33 as well: 12 of 400 each, always exactly one ahead).
+ if(k<k_before || k>k_after+1)throw std::runtime_error("guarded read returned clear "+std::to_string(k)+" outside the bracket ["+std::to_string(k_before)+","+std::to_string(k_after)+"]");
  w.queue->drain();assert(s.memory.load(0x70008044,4)==put);
  std::vector<std::uint8_t> last(pixels.size());s.memory.transfer(0xc0100000,last.data(),last.size(),false);
  if(uniform_clear(last)!=kClears)throw std::runtime_error("final surface is not the last clear colour");
@@ -324,11 +326,18 @@ class BoundedDrain(unittest.TestCase):
         cpp.with_suffix('.build.log').write_text(result.stdout + result.stderr)
         assert result.returncode == 0, result.stderr[-12000:]
 
+    # The flip modes describe the serial contract: the FIFO stops at a queued flip until its event is out. With a held flip
+    # (ANYPS3_RSX_FLIP_ASYNC) or front labels the FIFO runs past it by design; test_rsx_held_flip and test_rsx_fifo_contract
+    # cover that order. The drain modes (prefix, sustained, read_*) run with the defaults.
+    SERIAL_FLIPS = {'ANYPS3_RSX_FLIP_ASYNC': '0', 'ANYPS3_RSX_FRONT_LABELS': '0'}
+
     def run_mode(self, mode, attempts=1, include_stderr=False, **extra):
         env = dict(os.environ, LP_NUM_THREADS='4', ANYPS3_VK_DEVICE='lavapipe', VK_DRIVER_FILES='/usr/share/vulkan/icd.d/lvp_icd.json',
                    ANYPS3_SPU_WORKER='0')
         env.pop('ANYPS3_RSX_HOST_DRAIN', None)
         env.pop('ANYPS3_RSX_FLIP_EARLY', None)
+        if mode.startswith('flip_') or mode == 'event_claim':
+            env.update(self.SERIAL_FLIPS)
         env.update(extra)
         for attempt in range(attempts):
             result = subprocess.run([str(self.exe), mode], capture_output=True, text=True, env=env, timeout=180)
@@ -458,6 +467,7 @@ class BoundedDrain(unittest.TestCase):
                    ANYPS3_SPU_WORKER='0', ANYPS3_FRAME_DIR=str(directory.resolve()), ANYPS3_FRAME_STRIDE='4')
         env.pop('ANYPS3_RSX_HOST_DRAIN', None)
         env.pop('ANYPS3_RSX_FLIP_EARLY', None)
+        env.update(self.SERIAL_FLIPS)
         result = subprocess.run([str(self.exe), 'flip_capture'], capture_output=True, text=True, env=env, timeout=180)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr[-4000:])
         self.assertIn('cannot create new RSX frame capture', result.stderr)
@@ -476,6 +486,7 @@ class BoundedDrain(unittest.TestCase):
                        ANYPS3_SPU_WORKER='0', ANYPS3_FRAME_DIR=str(directory.resolve()), ANYPS3_FRAME_STRIDE='4')
             env.pop('ANYPS3_RSX_HOST_DRAIN', None)
             env.pop('ANYPS3_RSX_FLIP_EARLY', None)
+            env.update(self.SERIAL_FLIPS)
             result = subprocess.run([str(self.exe), 'serial_capture'], capture_output=True, text=True, env=env, timeout=180)
             if occupied:
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr[-4000:])

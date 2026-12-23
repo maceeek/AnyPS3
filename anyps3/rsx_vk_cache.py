@@ -23,6 +23,8 @@ private:
     std::array<std::string,6> last_pipeline_parts{};
     std::uint64_t cache_clock=0;
 public:
+    // Shader files (first) and bytes (second) the cache helper has read ahead so far.
+    std::pair<std::uint64_t,std::uint64_t> shader_cache_preloaded()const{return cache_disk?std::make_pair(cache_disk->files.load(std::memory_order_acquire),cache_disk->bytes.load(std::memory_order_relaxed)):std::make_pair(std::uint64_t(0),std::uint64_t(0));}
     std::uint64_t shader_text_compares=0;   // full GLSL text comparisons on pipeline lookups (canonical owners avoid them)
 private:
     // `canonical` is the first live owner seen with byte-identical text: different source owners of one text (distinct
@@ -93,6 +95,46 @@ private:
     }
     // A checksum detects accidental damage; exact source comparison resolves
     // filename-hash collisions. These files are local compiler artifacts.
+    // Host disk work that must not stall the RSX owner. A shader's first use read its file on the owner thread; outside the page
+    // cache that is one disk access, 6.5 ms with an NVMe device in a power-saving state (HIRES10: single 7-9 ms FIFO runs with one
+    // context switch, right before vkCreateGraphicsPipelines). The helper reads the cached shaders once into the page cache,
+    // newest first (ANYPS3_RSX_DISK_CACHE_PRELOAD_MB, default 2048, 0 = off), and does the write-time refresh of a file that was used.
+    struct CacheDisk {
+        std::mutex mutex;std::condition_variable wake;std::deque<std::filesystem::path> used;bool stopping=false;
+        std::filesystem::path root;std::uint64_t limit;std::atomic<std::uint64_t> files{0},bytes{0};std::thread thread;
+        CacheDisk(std::filesystem::path r,std::uint64_t n):root(std::move(r)),limit(n){thread=std::thread([this]{
+#if defined(__linux__)
+            ::pthread_setname_np(::pthread_self(),"rsx-cache");
+#endif
+            try{anyps3_slice::compute_thread();run();}catch(...){}});}   // an optimization: the owner still reads what is missing
+        ~CacheDisk(){{std::lock_guard<std::mutex> lock(mutex);stopping=true;}wake.notify_all();if(thread.joinable())thread.join();}
+        void touch(std::filesystem::path path){{std::lock_guard<std::mutex> lock(mutex);used.push_back(std::move(path));}wake.notify_one();}
+        bool refresh(){   // false: stopping and nothing left
+            for(;;){std::filesystem::path path;
+                {std::lock_guard<std::mutex> lock(mutex);if(used.empty())return !stopping;path=std::move(used.front());used.pop_front();}
+                std::error_code ec;std::filesystem::last_write_time(path,std::filesystem::file_time_type::clock::now(),ec);}
+        }
+        void run(){
+            struct Entry{std::filesystem::path path;std::filesystem::file_time_type time;std::uint64_t size;};std::vector<Entry> entries;std::error_code ec;
+            if(limit)for(std::filesystem::directory_iterator it(root,ec),end;!ec && it!=end;it.increment(ec)){
+                const auto name=it->path().filename().string();if(name.rfind("spv-",0)!=0 || name.size()<4 || name.substr(name.size()-4)!=".bin")continue;
+                std::error_code gone;const auto size=it->file_size(gone);if(gone)continue;const auto time=it->last_write_time(gone);if(gone)continue;
+                entries.push_back({it->path(),time,size});}
+            std::sort(entries.begin(),entries.end(),[](const auto& a,const auto& b){return a.time>b.time;});
+            std::vector<char> scratch(1<<18);
+            for(const auto& entry:entries){
+                if(bytes.load(std::memory_order_relaxed)+entry.size>limit || !refresh())break;
+                std::ifstream in(entry.path,std::ios::binary);while(in.read(scratch.data(),std::streamsize(scratch.size()))){}
+                bytes.fetch_add(entry.size,std::memory_order_relaxed);files.fetch_add(1,std::memory_order_release);}
+            while(refresh()){std::unique_lock<std::mutex> lock(mutex);wake.wait(lock,[&]{return stopping || !used.empty();});}
+        }
+    };
+    std::unique_ptr<CacheDisk> cache_disk;
+    static std::uint64_t cache_preload_bytes(){
+        const char* v=std::getenv("ANYPS3_RSX_DISK_CACHE_PRELOAD_MB");if(!v)return UINT64_C(2048)<<20;
+        const std::string text=v;if(text.empty() || text.size()>7 || text.find_first_not_of("0123456789")!=std::string::npos)throw std::runtime_error("invalid ANYPS3_RSX_DISK_CACHE_PRELOAD_MB");
+        return std::uint64_t(std::stoull(text))<<20;
+    }
     std::vector<char> cache_read(const std::filesystem::path& path){
         std::ifstream in(path,std::ios::binary|std::ios::ate);if(!in)return {};
         const auto n=in.tellg();if(n<16 || std::uint64_t(n)>16+pipeline_cache_max_bytes){++compile_stats.cache_rejected;return {};}
@@ -100,7 +142,8 @@ private:
         if(!in.read(blob.data(),blob.size())){cache_io_error();return {};}
         std::uint64_t sum=0;std::memcpy(&sum,blob.data()+8,8);
         if(std::memcmp(blob.data(),"ANYVK008",8) || sum!=cache_hash(blob.data()+16,blob.size()-16)){++compile_stats.cache_rejected;return {};}
-        std::error_code ec;std::filesystem::last_write_time(path,std::filesystem::file_time_type::clock::now(),ec);
+        if(cache_disk)cache_disk->touch(path);
+        else{std::error_code ec;std::filesystem::last_write_time(path,std::filesystem::file_time_type::clock::now(),ec);}
         return {blob.begin()+16,blob.end()};
     }
     // Persistent SPIR-V + pipeline-cache files are bounded by count and bytes (LRU by write time; a read refreshes it). The old
@@ -185,6 +228,7 @@ private:
         if(const auto* root=std::getenv("ANYPS3_CACHE_ROOT");root && *root){
             std::error_code ec;vk_cache_root=std::filesystem::path(root)/"vk";std::filesystem::create_directories(vk_cache_root,ec);
             if(ec){cache_io_error();vk_cache_root.clear();}
+            else cache_disk=std::make_unique<CacheDisk>(vk_cache_root,cache_preload_bytes());
         }
         VkPhysicalDeviceProperties p{};vkGetPhysicalDeviceProperties(physical,&p);
         std::string id=std::to_string(p.vendorID)+"-"+std::to_string(p.deviceID)+"-"+std::to_string(p.driverVersion)+"-";
@@ -266,7 +310,7 @@ private:
         pipeline_cache_dirty=false;cache_saved_at=std::chrono::steady_clock::now();
         if(force){pipeline_cache_saved(write_pipeline_cache(device,physical,pipeline_cache,pipeline_cache_path));return;}
         try{pipeline_cache_saving=std::async(std::launch::async,[device=device,physical=physical,cache=pipeline_cache,path=pipeline_cache_path]{
-                return write_pipeline_cache(device,physical,cache,path);});}
+                anyps3_slice::compute_thread();return write_pipeline_cache(device,physical,cache,path);});}
         catch(...){pipeline_cache_dirty=true;cache_io_error();}
     }
 public:

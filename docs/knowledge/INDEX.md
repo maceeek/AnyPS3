@@ -12,7 +12,9 @@ Entry point for the next model, a new run or a human. A record here does not, by
 
 ## Records (newest first; each describes its own snapshot)
 
-- 2026-11-09 [HIRES9-PC](experiments/2026-11-09-hires9-pc.md): **the last game measurement on the PC** — first game run of the
+- 2026-12-23 [HIRES10](experiments/2026-12-23-hires10.md): **the last game measurement on the PC** — 1440p walk from 43 to about 60 FPS; two routes,
+  thread placement by L3 domain, shader read-ahead, coverage draws inside visual MSAA; what is left is the respawn.
+- 2026-11-09 [HIRES9-PC](experiments/2026-11-09-hires9-pc.md): first game run of the
   cloud rounds; the H5 geometry reuse thrashed (11 FPS) and is off by default; 1440p walk 43.1 / 43.2 FPS (1034: 39.8 / 40.2),
   720p 52.3 / 53.2; pool and test fixes; recorder teal check clean; disk-cleanup plan prepared.
 - 2026-11-01 [cloud HIRES9](experiments/2026-11-01-cloud-hires9.md): PPU inline guest accesses through one pointer, MOVBE,
