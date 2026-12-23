@@ -20,7 +20,8 @@ progress log up to 2026-11-01 (every build, stop and wave) is archived as
 | 2026-10-25/27 | 960–1035 | HIRES/HIRES2 waves: 1440p walking 37.3 / 35.9 (960) → **39.9 / 40.6 FPS (1031)**, GPU 19 → 15.4 ms. Blockers: RSX worker ~21 ms, main thread ~14.8 ms, GPU ~15.4 ms, stutter. Merged to main (PR #14). |
 | 2026-10-28 … 11-01 | — (cloud) | HIRES3–HIRES9 on branch `ccr-b1a3987e-aypb5o` (PR #15), no game run: RSX worker per-draw cuts, GPU barrier cuts, device-memory pool, SPU job −50 % non-FP Ir, PPU page code −11..−18 % Ir. Unmeasured in the game. |
 | 2026-11-01 | — | Documentation cleanup: superseded material moved to [archive/](archive/README.md). |
-| 2026-11-09 | 1036–1037 | HIRES9-PC: the cloud tip as merged walks at 11 FPS (H5 geometry reuse thrashes); with reuse off by default **1037 walks at 43.1 / 43.2 FPS at 1440p** (1034: 39.8 / 40.2) and **52.3 / 53.2 at 720p** (960: 44.4 / 44.7). Pool and test fixes; recorder on for GUI Play. **Last game measurement.** |
-| 2026-12-23 | 1038–1068 | HIRES10: 1440p walk 43 → about 60 FPS. 1068: 59.43 / 59.54 on the original route (99.5 % one-vblank, misses the 59.7 mean because of respawns), 59.73 / 59.72 on a lighter platform route. |
+| 2026-11-09 | 1036–1037 | HIRES9-PC: the cloud tip as merged walks at 11 FPS (H5 geometry reuse thrashes); with reuse off by default **1037 walks at 43.1 / 43.2 FPS at 1440p** (1034: 39.8 / 40.2) and **52.3 / 53.2 at 720p** (960: 44.4 / 44.7). Pool and test fixes; recorder on for GUI Play. |
+| 2026-12-23 | 1038–1068 | HIRES10: 1440p walk 43 → about 60 FPS. 1068: 59.43 / 59.54 on the original route (99.5 % one-vblank, misses the 59.7 mean because of respawns), 59.73 / 59.72 on a lighter platform route. Merged to main (PR #17). |
+| 2026-12-23 | 1069 | Compiler trial: Clang 23.1.7 runs the game, no gain visible in one walk each; GCC stays. Manager UI rework and the package-installing installer merged (PR #18, #19). Old builds and superseded documents cleaned up. |
 
 A physical gamepad works according to the user (2026-12-23). Not reached yet: a mean of 59.7 FPS at 1440p on the original route (respawn hitches).

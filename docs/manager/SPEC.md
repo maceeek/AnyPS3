@@ -1,6 +1,6 @@
 # AnyPS3 Manager: game library, CLI and Qt GUI (specification)
 
-Date: 2026-10-20. Status: **brief for the implementing agent**, nothing here is implemented yet.
+Date: 2026-10-20. Status: **the original brief, implemented since**; [README.md](README.md) describes the manager as it is now.
 Facts about the current code are marked **verified** (checked in the source/artifacts on this date) or **to verify**.
 Everything else is a requirement or a proposal.
 

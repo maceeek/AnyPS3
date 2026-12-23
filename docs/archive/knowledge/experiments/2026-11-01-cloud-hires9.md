@@ -168,7 +168,7 @@ Native (L, `-march=native`, median of 3 alternating rounds, 4 shared vCPUs; nois
   `nice -n 5`, `ANYPS3_REQUIRE_VULKAN=1`, lavapipe; ~8.9 h of module time, finished 2026-11-01 21:48 UTC): **188 OK,
   16 failing, no regression found.**
   - **All 16 fail exactly as in the HIRES7 suite** (same failing tests and the same FAIL/ERROR lines, compared mechanically
-    with `cmp_fail.sh`). They are the container-only modules listed in [HANDOFF](../HANDOFF.md):
+    with `cmp_fail.sh`). They are the container-only modules listed in [HANDOFF](../../../knowledge/HANDOFF.md):
     - `local/` tools missing: `test_sample_profile`, `test_sample_profile_integration`, `test_spudyn_profile`,
       `test_spuperf2_capture`;
     - SDL offscreen: `test_present_window`;
@@ -204,7 +204,7 @@ Native (L, `-march=native`, median of 3 alternating rounds, 4 shared vCPUs; nois
 ## First next actions on the real PC
 
 Consolidated with the open items of every round into one ordered plan in
-[CURRENT](../CURRENT.md#first-next-actions-on-the-pc-one-plan-replaces-the-per-round-lists); the HIRES9-specific items:
+[CURRENT](../../../knowledge/CURRENT.md); the HIRES9-specific items:
 
 
 - One integration build of the branch tip; QUIET alternating 1440p walks against abaeba4 (HIRES8) or d1177e9 (HIRES7):

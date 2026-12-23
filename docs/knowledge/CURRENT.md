@@ -21,7 +21,7 @@ with the virtual pad and the first level `great_clock_a`, all through static PPU
   1920×1408 and resampled 4:3 horizontally. Full 2560-column detail would need a horizontal scale of 8/3, **a user decision, open**.
 - **720p (scale 1):** standing still holds the 60 Hz cap (1067: 59.94). Walking was last measured with 1037 (52.3 / 53.2 FPS), **not since HIRES10**.
 
-## Last PC measurement — HIRES10, 2026-12-23 (branch `claude/hires10`)
+## Last PC measurement — HIRES10, 2026-12-23 (merged to `main`)
 
 Scale 2, 90-second virtual-pad walks with the fast-scale switches. Two routes, reported separately: the **original route** (timed input,
 4–5 deaths per walk) and the **platform route** (closed loop, meant to avoid deaths).
@@ -43,10 +43,8 @@ Scale 2, 90-second virtual-pad walks with the fast-scale switches. Two routes, r
   time slice, L3 split, shader read-ahead.
 - **Open image issue:** regular dots along floor edges, at every scale and older than this work.
 
-Record: [HIRES10](experiments/2026-12-23-hires10.md). Previous ones: [HIRES9-PC](experiments/2026-11-09-hires9-pc.md),
-[HIRES/HIRES2](experiments/2026-10-25-hires-wave.md), cloud rounds [H3](experiments/2026-10-28-cloud-hires3.md),
-[H4](experiments/2026-10-30-cloud-hires4.md), [H5](experiments/2026-10-31-cloud-hires5.md), [H6](experiments/2026-10-31-cloud-hires6.md),
-[H7](experiments/2026-11-01-cloud-hires7.md), [H8](experiments/2026-11-01-cloud-hires8.md), [H9](experiments/2026-11-01-cloud-hires9.md).
+Record: [HIRES10](experiments/2026-12-23-hires10.md). Older ones, including HIRES9-PC and the cloud rounds H3–H9, are listed in the
+[archive](../archive/README.md).
 
 ## A/B switches (defaults verified in the code, 2026-11-09; HIRES10 rows 2026-12-23)
 
@@ -80,7 +78,7 @@ The HIRES9 PPU memory and block-head cuts and the HIRES8 jump tables have no swi
 
 ## First next actions (after HIRES10)
 
-1. **Full test suite** on the committed state (`work/hires10/suite.sh OUT`); it was skipped because the user needed the PC. Targeted tests are in the record.
+1. **Full test suite** on the merged state (`work/hires10/suite.sh OUT`, where OUT is an **absolute** path); it was skipped because the user needed the PC. Targeted tests are in the record.
 2. **720p walk** with the current build; the last figure is from 1037.
 3. **Respawn hitch**, if it matters: guest loads checked by the MMU (estimated gain ≤ 15 %, see the record).
 4. **Dots along floor edges** (older image issue): find the draw that produces them.
@@ -95,6 +93,8 @@ The HIRES9 PPU memory and block-head cuts and the HIRES8 jump tables have no swi
   - `ANYPS3_SPU_PROFILE` distorts the SPU and the clocks; use only `ANYPS3_PERF_REPORT=1` (older).
   - valgrind rejects the flat view's `mremap` duplication. PPU callgrind figures before H8 measured the slow memory path, so
     `bench/ppu_bench.py` shims it (`-DBENCH_MREMAP_SHIM`) (H8).
+- **Compiler:** Clang 23.1.7 instead of GCC 16.2.1 showed no gain in one walk each (inconclusive: the difference is within the noise). The
+  user decided to stay with GCC ([record](experiments/2026-12-23-hires10.md#compiler-trial-clang-instead-of-gcc-one-walk-each)).
 - **GPU:**
   - Pipeline compiles do not cause the 140–180 ms walking hitches (46 ms of creation in all of 1031a2) (HIRES2).
   - Multiview or layered visual planes do not help: 960sx1/sx2 GPU 20.8 / 19.4 ms (HIRES2).
@@ -211,7 +211,10 @@ ANYPS3_EXTRA_CXXFLAGS='-march=native -ffp-contract=off' ANYPS3_RSX_VK_BUILD=1 PY
   python local/ratchet/tools/virtual_pad.py build -j 16 local/ratchet/native-bundle-N local/ratchet/native-virtual-N
 # Whole-commit snapshot + build (HIRES9-PC; snapshot = git archive of COMMIT, holds the compile lock via the caller):
 bash local/ratchet/tools/snapshot_build_git.sh N COMMIT "README text"   # see work/hires9pc/build-1037.sh for the lock wrapper
-# 1440p walk of any build (QUIET; append ANYPS3_RENDER_SCALE=1 for 720p) and its report (writes local/ratchet/walking-RUN.json):
+# 1440p walk as in HIRES10 (silent, QUIET; the compile log of BUILD must end with rc=0 and the snapshot line, otherwise it exits without a message):
+CPUS=0-23 bash local/ratchet/work/hires10/fullshm.sh BUILD RUN ANYPS3_RENDER_SCALE_LAZY_NATIVE=1 ANYPS3_RENDER_SCALE_MSAA=1 \
+  ANYPS3_RENDER_SCALE_MSAA_LOAD=1 ANYPS3_RSX_FLIGHTS=8   # result: native-virtual-RUN/level-summary.json; low.sh fl.py RUN, low.sh lost.py RUN
+# The older walk without these switches (append ANYPS3_RENDER_SCALE=1 for 720p) and its report (writes local/ratchet/walking-RUN.json):
 QUIET=1 bash local/ratchet/work/hires9pc/measure-walk-b.sh BUILD RUN [ENV=VAL ...]   # RUN must start with BUILD
 python local/ratchet/report-walking.py RUN
 # Stutter / marks analysis: local/ratchet/work/hires2s/tools/{hitch_marks.py,marks_worst.py}; SPU-wait split:
@@ -234,23 +237,22 @@ bash local/ratchet/tools/measure_menu.sh N 0-5,12-17 ANYPS3_RSX_WORKER=1 ANYPS3_
 - Walks use `measure-walk-N.sh`: QUIET, WARM20/WIN90, `walk-timed.py`, recorder=1. Each run gets a private CoW HDD from
   `walk-hdd-template-20261025/` (`ANYPS3_HDD_ROOT`); concurrent runs must never share an HDD.
 - The PC agent shell is zsh, so an unquoted `$FILES` stays one word; use bash arrays.
-- Builds cited as baselines: 706, 960, 1031, 1034, 1037 (1035 for MSAA), 1067, 1068. They must survive any `local/ratchet` cleanup.
-- Cleanup of 2026-11-09 (≈ 137 GiB, [record](experiments/2026-11-09-hires9-pc.md#disk-cleanup--applied-on-the-users-request-verified)):
-  only baselines 706, 960, 1031, 1034, 1035 and builds ≥ 1036 remain runnable; per-run HDD copies of old runs are gone.
-- Cleanup of 2026-11-28 (58 GiB, `local/ratchet/work/cleanup-2026-11-28/`: `cleanup.sh`, `apply.txt`): `disc.complete.iso`
-  is a hardlink to the cmp-identical ISO in `~/Stažené`. `game-complete/` files > 1 MiB were hardlinked to the GUI library
-  copy, which was then deleted on request (essentials: `archive/anyps3-library-essentials-2026-11-28.tar.zst`); they are
-  plain files again but stay read-only (mode 444).
-- Storage since 2026-11-28: `local/` is a bind mount of `/data/anyps3-local` (btrfs subvolume `@data` on the KC3000, zstd:1,
-  reflinks work: `cp --reflink=always`). The read-only game data stays on the SN5000 in `~/AnyPS3-gamedata/ratchet/`
-  (`game-complete/`, `disc.complete.iso`); `local/ratchet/` holds symlinks to them.
-  Deleted: 13 per-run `cache/anyps3-*`, cmp-identical `program`/`program.elf` in the run dirs of 960/1034/1036/1037 and the 11
-  per-run `walk-hdd-*` copies (written files in `archive/walk-hdd-deltas-2026-11-28.tar.zst`). `/home` free 309 → 370 GB.
-  On request also gone: build 1036 binaries, C++ and bundle (superseded by 1037; logs/json and `source-snapshot-1036` kept,
-  rebuild from `a114612`), and the old GUI release `~/.local/share/anyps3-app/releases/release.P95KR5fj`.
+
+## Local data (PC)
+
+- **Runnable builds:** 706, 960, 1031, 1034, 1035 (MSAA), 1037, 1067, 1068. They are cited as baselines and must survive any cleanup.
+- **Cleanup of 2026-12-23** (user request; `local/ratchet/work/cleanup-2026-12-23/`: `cleanup.sh`, `archived.txt`, `deleted.txt`): builds and runs 1038–1066
+  and 1069 were deleted with their HDD copies and frame rings, also the per-run cache scratch and object-cache entries older than 1068.
+  - Kept from them: json, logs and text files in `archive/hires10-runs-2026-12-23.tar.zst` (1971 files). Frame rings and images are gone.
+  - Every `source-snapshot-N` is kept, so a build can be made again under a new number.
+  - 1067/1068 runs: the binaries identical to the build, the HDD copies and the frames were deleted (frame 65 of the railing comparison is kept as PNG);
+    their frame rings are `.bin.zst`.
+- **Storage:** `local/` is a bind mount of `/data/anyps3-local` (btrfs, zstd:1, reflinks work). The read-only game data is in
+  `~/AnyPS3-gamedata/ratchet/` (`game-complete/`, `disc.complete.iso`); `local/ratchet/` holds symlinks to it.
+- Earlier cleanups: [archived note](../archive/knowledge/history/local-cleanups-to-2026-12-23.md).
 - Logs over 1 MiB are `.zst`. Old source snapshots are in `local/ratchet/archive/source-snapshots-*.tar.zst`, restored with
   `zstd -dc --long=27 … | tar -xf - source-snapshot-N` (cleanup of 2026-10-25:
   [archived note](../archive/knowledge/history/CURRENT-2026-10-21-to-10-25.md#local-data-cleanup--2026-10-25-user-request)).
 
 Split compilation: `build_game` writes `units.json`, `anyps3.hpp`, `program.cpp` (runtime, main) and ~96 `ppu-*.cpp` +
-~96 `spu-*.cpp`, compiled in parallel in ~4 min.
+~96 `spu-*.cpp`, compiled in parallel (1068: about 11 min with 18 jobs and GCC).

@@ -628,16 +628,16 @@ CPU scaled blits (fast2/fix7-stutter). See knowledge/experiments/2026-10-23-fix7
 
 2026-10-25 evening HIRES wave: 1440p walking baseline 882 = 33.15 FPS (720p 44.68); 1440p image was 720p-derived (MSAA sample-grid layout bug, fixed on hires/integ, unmeasured). Per-draw CPU and Vulkan cost cuts merged, unmeasured; build 960 queued. See knowledge/experiments/2026-10-25-hires-wave.md.
 
-- 2026-10-27: HIRES2 wave (two Opus agents, fresh instances per ~300k context; power outage at 16:53). 1440p walking 1031 39.91/40.58 FPS vs main 37.27/35.89, GPU 15.4 vs 19.0 ms; remaining blockers RSX worker (~21 ms heavy frames), main guest thread (~14.8 ms, ~3.9 ms SPU-job wait) and scale-2 GPU (~15.4 ms). Goal open. Branch `claude/hires2-wave`. [Record](../knowledge/experiments/2026-10-25-hires-wave.md).
+- 2026-10-27: HIRES2 wave (two Opus agents, fresh instances per ~300k context; power outage at 16:53). 1440p walking 1031 39.91/40.58 FPS vs main 37.27/35.89, GPU 15.4 vs 19.0 ms; remaining blockers RSX worker (~21 ms heavy frames), main guest thread (~14.8 ms, ~3.9 ms SPU-job wait) and scale-2 GPU (~15.4 ms). Goal open. Branch `claude/hires2-wave`. [Record](knowledge/experiments/2026-10-25-hires-wave.md).
 
 - 2026-10-28: cloud round HIRES3 (no game/GPU): device-memory pool for the 1440p alloc/free hitches, three exact per-draw CPU
   cuts and typed-RTT literals on branch `ccr-8139488c-79xg7b`, lavapipe-tested with mutation checks; nothing measured in the
-  game. [Record](../knowledge/experiments/2026-10-28-cloud-hires3.md).
+  game. [Record](knowledge/experiments/2026-10-28-cloud-hires3.md).
 - 2026-10-30/31: cloud round HIRES4 (no game/GPU): three Opus agents cut the RSX worker's host instructions exactly —
   per-draw path, FIFO decode and actions, renderer-thread guest-memory admission (page cursor, one-page reads, Range
   creation; switches default on). Callgrind on a game-shaped stream: −37 % worker Ir/frame with 500 indexed draws, −51 %
   between draws; derived heavy-frame worker ~15–16 ms, still above 13 ms; nothing measured in the game. Branch
-  `ccr-b1a3987e-aypb5o`. [Record](../knowledge/experiments/2026-10-30-cloud-hires4.md).
+  `ccr-b1a3987e-aypb5o`. [Record](knowledge/experiments/2026-10-30-cloud-hires4.md).
 - 2026-10-31: knowledge-base cleanup (user request): CURRENT/HANDOFF sections of 2026-10-21 to 2026-10-25 and the superseded
   runtime handoffs 198–246 moved to `docs/knowledge/history/` (links rebased), a dated summary at the top of CURRENT; cloud
   container: merged agent worktrees/branches and finished-round bench builds removed. The PC's `local/ratchet` builds were
@@ -646,23 +646,23 @@ CPU scaled blits (fast2/fix7-stutter). See knowledge/experiments/2026-10-23-fix7
   unchanged vertex inputs and index spans under CPU-dirty watches (`ANYPS3_RSX_GEOMETRY_REUSE`, default on), an O(log n)
   dirty-watch registry, exact index/state-path cuts. Callgrind: −24.3 % worker Ir per indexed draw (game-shaped −28.7 %);
   derived heavy-frame worker ≈ 13 ms only if the game's geometry is static; nothing measured in the game. Branch
-  `ccr-b1a3987e-aypb5o`. [Record](../knowledge/experiments/2026-10-31-cloud-hires5.md).
+  `ccr-b1a3987e-aypb5o`. [Record](knowledge/experiments/2026-10-31-cloud-hires5.md).
 - 2026-10-31: cloud round HIRES6 (no game/GPU): two Opus agents — RSX worker CPU (game-shaped bench mode `tracked=1`;
   single-part inline `GuestMemory::Range`, shared cached triangles on index hits, constant-window registers out of the
   register blocks, all-plain FIFO packets, no GET publication before BEGIN; draw unit −9.9 %, default mode −6.3 %, target
   −25 % missed) and GPU work at scale 2 (exact barrier cuts 17 → 10 per frame on a synthetic stream, GPU mark attribution of
   clears/copies — a hypothesis for the 12.6 µs native pass begins —, work counters, visual 2× MSAA load path default off,
   NVIDIA test pending). Derived worker ≈ 12.5 ms at 2000 draws; nothing measured in the game. Branch `ccr-b1a3987e-aypb5o`.
-  [Record](../knowledge/experiments/2026-10-31-cloud-hires6.md).
+  [Record](knowledge/experiments/2026-10-31-cloud-hires6.md).
 - 2026-11-01: cloud round HIRES7 (no game/GPU): two Opus agents — SPU job speed (new synthetic SPU job through the production
   lifter/runtime; DMA path without heap spans/locks and with a 16-byte atomic body, proven FP underflow lanes in the vector
   path, BRSL chaining without the dispatcher: −16.6 % host Ir) and RSX worker work moved onto the draw recorder (batch
   reset/begin, submit incl. the async DMA prelude, plane clears: worker draw unit −11.3 %). Full suite over HIRES6+7: no
   regression. Derived worker ≈ 11.6 ms at 2000 draws; the main thread is the likely next limit; nothing measured in the game.
-  Branch `ccr-b1a3987e-aypb5o`. [Record](../knowledge/experiments/2026-11-01-cloud-hires7.md).
+  Branch `ccr-b1a3987e-aypb5o`. [Record](knowledge/experiments/2026-11-01-cloud-hires7.md).
 - 2026-11-01: cloud round HIRES8 (no game/GPU): three Opus agents on the main guest thread — generated SPU code (self loops
   keep registers in host locals; no call returning into the store checks, so GCC stops homing live vectors on the stack:
   synthetic job −39 % native AVX-512 time, −34 % non-FP host Ir, code −2.4 %) and PPU page dispatch (one jump table per page,
   host-call return prediction `ANYPS3_PPU_RET_DEPTH`: call kernels −7..−14 % Ir, target −25 % missed). Earlier PPU callgrind
   figures had measured the slow memory path (valgrind `mremap`). Nothing measured in the game. Branch `ccr-b1a3987e-aypb5o`.
-  [Record](../knowledge/experiments/2026-11-01-cloud-hires8.md).
+  [Record](knowledge/experiments/2026-11-01-cloud-hires8.md).
