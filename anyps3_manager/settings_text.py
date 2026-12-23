@@ -12,9 +12,10 @@ GROUPS = {"Video": "Picture", "Audio": "Sound", "Input": "Controller", "Saves": 
 
 
 # The offered resolutions: ANYPS3_RENDER_SCALE value -> name. The runtime multiplies
-# the game's own picture (720p for the supported game) and accepts whole numbers
-# only, so there is no 1080p (1.5) yet. This is the one list to extend.
-RESOLUTIONS = {1: "Native (720p)", 2: "1440p", 3: "4K (2160p)", 4: "2880p"}
+# the game's own picture (720p for the supported game) and accepts exactly these
+# values. This is the one list to extend, together with the runtime's own table
+# (graphics_render_scales in anyps3/rsx_vk_graphics.py).
+RESOLUTIONS = {1: "Native (720p)", 1.5: "1080p", 2: "1440p", 3: "4K (2160p)", 4: "2880p"}
 
 
 def text(label, description, **extra):

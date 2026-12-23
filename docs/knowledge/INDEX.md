@@ -12,6 +12,7 @@ Entry point for the next model, a new run or a human. A record here does not, by
 
 ## Records (newest first; each describes its own snapshot)
 
+- 2026-12-23 [Render scale 1.5 (1080p)](experiments/2026-12-23-render-scale-1080p.md): build 1070 walks at 59.4 / 59.5 FPS, 1440p unchanged.
 - 2026-12-23 [HIRES10](experiments/2026-12-23-hires10.md): **the last game measurement on the PC** — 1440p walk from 43 to about 60 FPS; two routes,
   thread placement by L3 domain, shader read-ahead, coverage draws inside visual MSAA; what is left is the respawn.
 

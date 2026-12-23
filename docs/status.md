@@ -29,12 +29,13 @@ level; one walk with the previous build in a demanding part ran without a single
 therefore missed on the original route.
 
 "2x" renders the game's 960×704 scene at 1920×1408 and scales it to a 2560×1440 output, so horizontal detail is below full 1440p.
+1080p (build 1070, original test route) walks at 59.4 / 59.5 FPS with 99.5 % / 99.6 % of the frames on time, the same as 1440p. It needs a
+game build made with this version or later, see [Resolution](manager/README.md#resolution).
 Standing still runs at 60 FPS at native 720p too; walking at 720p has not been measured again since the recent speedups.
 
 ## Known issues
 
 - Each death causes a short hitch of about 7 frames while the game reloads.
 - Small regular dots appear along some floor edges, at every resolution.
-- 1080p is not available yet, see [Resolution](manager/README.md#resolution).
 
 Details and evidence: [current state](knowledge/CURRENT.md) and [progress log](menu-progress.md).

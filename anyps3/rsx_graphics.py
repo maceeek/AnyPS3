@@ -1317,7 +1317,7 @@ struct Session {
         ++surface_image_misses;auto image=vk.graphics_image(*batch,f,w,h,layers,depth);
         // The equal-footprint GPU path keeps ~67 MiB live in the measured
         // frame; retain a bounded working set instead of reallocating it.
-        const std::uint64_t budget=96*1024*1024ull*(vk.graphics_render_scale==1?1:1+vk.graphics_render_scale*vk.graphics_render_scale);
+        const std::uint64_t budget=96*1024*1024ull*vk.graphics_render_scale.factor();
         while(!surface_images.empty() && (surface_images.size()>=64 || surface_image_bytes+image->memory_bytes>budget)){
             auto old=std::min_element(surface_images.begin(),surface_images.end(),[](const auto& a,const auto& b){return a.use<b.use;});
             surface_image_bytes-=old->image->memory_bytes;surface_images.erase(old);
@@ -1331,9 +1331,9 @@ struct Session {
         for(auto& entry:history_images)if(entry.slot==slot && entry.format==format && entry.width==width && entry.height==height && entry.samples==samples){entry.last_use=++resource_clock;return entry.image;}
         auto image=vk.graphics_image(*batch,format,width,height,samples);
         auto bytes=[&]{std::uint64_t n=0;for(const auto& e:history_images)n+=e.image->memory_bytes;return n;};
-        while(!history_images.empty() && (history_images.size()>=8 || bytes()+image->memory_bytes>(128*1024*1024ull*(vk.graphics_render_scale==1?1:1+vk.graphics_render_scale*vk.graphics_render_scale)))){
+        while(!history_images.empty() && (history_images.size()>=8 || bytes()+image->memory_bytes>(128*1024*1024ull*vk.graphics_render_scale.factor()))){
             auto old=std::min_element(history_images.begin(),history_images.end(),[](const auto& a,const auto& b){return a.last_use<b.last_use;});history_images.erase(old);}
-        if(image->memory_bytes<=(128*1024*1024ull*(vk.graphics_render_scale==1?1:1+vk.graphics_render_scale*vk.graphics_render_scale)))history_images.push_back({format,slot,width,height,samples,++resource_clock,image});
+        if(image->memory_bytes<=(128*1024*1024ull*vk.graphics_render_scale.factor()))history_images.push_back({format,slot,width,height,samples,++resource_clock,image});
         return image;
     }
     std::vector<RawTexture> raw_textures;
@@ -1854,7 +1854,7 @@ struct Session {
             at=vk.graphics_device_upload(*batch,data,bytes);}
         bool dirty=false;std::vector<VkBufferCopy> regions;
         std::vector<Surface> remainders;std::vector<std::shared_ptr<NativeVulkan::GraphicsImage>> replaced;
-        std::vector<std::pair<std::shared_ptr<NativeVulkan::GraphicsImage>,VisualHistoryUse>> history;std::uint64_t history_texels=0;
+        std::vector<std::pair<std::shared_ptr<NativeVulkan::GraphicsImage>,VisualHistoryUse>> history;std::uint64_t history_covered=0;
         for(auto i:olds){auto& old=surfaces[i];replaced.push_back(old.image);
             rebind_note("merge",&old,surface,int(format),discard);
             if(old.dirty){
@@ -1872,7 +1872,7 @@ struct Session {
                 }
                 // Dirty owners are disjoint, so mapped destination texels are too.
                 if(image->visual){auto use=visual_history_plan(old,surface,format,pairs);
-                    if(use.regions){history_texels+=use.texels;history.emplace_back(old.image,std::move(use));}}
+                    if(use.regions){history_covered+=use.covered;history.emplace_back(old.image,std::move(use));}}
                 }
                 std::vector<GuestMemory::HostGuard::Span> rest;
                 GuestMemory::HostGuard::difference(old.physical,surface.physical,[&](auto span){rest.push_back(span);});
@@ -1884,7 +1884,7 @@ struct Session {
         }
         if(!discard){vk.graphics_device_copies(*batch,regions);NativeVulkan::VisualWhy why(vk,"rebind_merge");
             // Fully mapped destinations need no native reconstruction first.
-            const bool complete=history_texels==std::uint64_t(surface.width)*surface.height*surface.samples;
+            const bool complete=history_covered==vk.graphics_render_scale.extent(surface.width)*vk.graphics_render_scale.extent(surface.height)*surface.samples;
             vk.graphics_unpack_upload(*batch,image,surface.format,surface.depth,t.bpp,t.pitch,surface.samples,plan->words,plan->gpu_words,nullptr,at,!complete);
             for(const auto& h:history)vk.graphics_visual_history(*batch,h.first,image,*h.second.regions,h.second.texels);}
         surfaces.erase(std::remove_if(surfaces.begin(),surfaces.end(),[&](const auto& s){return std::find(replaced.begin(),replaced.end(),s.image)!=replaced.end();}),surfaces.end());
@@ -2048,7 +2048,7 @@ struct Session {
     std::uint64_t grid_draws=0;
     bool sample_grid(const std::array<Target,4>& colors,unsigned count,const Target& depth,unsigned width,unsigned height,unsigned format,unsigned depth_format){
         static const bool on=rsx_switch("ANYPS3_RENDER_SCALE_SAMPLE_GRID",true);
-        if(!on || vk.graphics_render_scale<2 || !NativeVulkan::graphics_lazy_native())return false;
+        if(!on || !vk.graphics_render_scale.on() || !NativeVulkan::graphics_lazy_native())return false;
         auto owned=[&](const Target& t,unsigned f,bool z){const auto candidates=surface_index.equal_range(surface_key(t));
             for(auto it=candidates.first;it!=candidates.second;++it)if(it->second<surfaces.size()){const auto& s=surfaces[it->second];
                 if(!s.partial && s.same(t,width*2,height*2,1,f,z) && s.image && s.image->visual)return true;}
@@ -2104,7 +2104,7 @@ struct Session {
             for(const auto& span:affected)flush(true,reinterpret_cast<const void*>(span.begin),span.end-span.begin,"surface_alias");
             surfaces.erase(std::remove_if(surfaces.begin(),surfaces.end(),aliases),surfaces.end());refresh_surface_watches();
         }
-        const auto image_factor=vk.graphics_render_scale==1?1:1+vk.graphics_render_scale*vk.graphics_render_scale;
+        const auto image_factor=vk.graphics_render_scale.factor();
         const auto bytes_required=std::uint64_t(width)*height*samples*image_bpp(f)*image_factor;
         auto cached_bytes=[&]{std::uint64_t n=0;for(const auto& entry:surfaces)n+=entry.image->memory_bytes;return n;};
         while(!surfaces.empty() && (surfaces.size()>=64 || cached_bytes()+bytes_required>256*1024*1024ull*image_factor)){
@@ -2552,7 +2552,7 @@ template<class Vertex> static bool prepared(Session& session,const std::vector<s
     if(alias){bool parallel_alias=false;if(!draw_alias(session,std::move(data),*fs,colors,depth,width,height,samples,count,vertices,x0,y0,x1,y1,parallel_alias))return attempt.reject("color_depth_alias_device_capacity");
         attempt.path(parallel_alias?"parallel_attachment_alias":"component_attachment_alias");return true;}
     attempt.path("scalar_fragment");
-    const auto visual_blob_bytes=vk.graphics_render_scale>1?blob_bytes:0;
+    const auto visual_blob_bytes=vk.graphics_render_scale.on()?blob_bytes:0;
     if(visual_blob_bytes && !session.ensure_upload_capacity(blob_bytes+tail_bytes+visual_blob_bytes+128*1024))throw std::runtime_error("RSX paired draw exceeds staging capacity");
     if(session.batch->used+blob_bytes+visual_blob_bytes+32*1024*1024>session.batch->capacity || session.batch->visibility_count+samples>=1000 || session.batch->pipeline_pins.size()>=64)session.submit_async("batch_capacity");
     std::array<std::shared_ptr<NativeVulkan::GraphicsImage>,4> images{};std::shared_ptr<NativeVulkan::GraphicsImage> z;

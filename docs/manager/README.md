@@ -276,13 +276,17 @@ within one cache group switches the split off.
 
 ### Resolution
 
-In **Settings → Picture → Resolution**, select Native (720p), 1440p, 4K (2160p) or
-2880p. They are stored as `video.render_scale` 1, 2, 3 and 4, which multiplies both
-dimensions of the game's picture: Ratchet's 1280×720 becomes 2560×1440 at 2. The
-names are for games that draw at 720p. There is no 1080p: it would be 1.5, and
-`ANYPS3_RENDER_SCALE` accepts whole numbers from 1 to 4 only. A new choice is added
-in one place, `RESOLUTIONS` in `anyps3_manager/settings_text.py`. The setting is saved globally or per title and takes effect on
-the next launch. CLI: `run TITLE --set video.render_scale=2`.
+In **Settings → Picture → Resolution**, select Native (720p), 1080p, 1440p, 4K
+(2160p) or 2880p. They are stored as `video.render_scale` 1, 1.5, 2, 3 and 4, which
+multiplies both dimensions of the game's picture: Ratchet's 1280×720 becomes 1920×1080
+at 1.5 and 2560×1440 at 2. The names are for games that draw at 720p. No other values
+are accepted. The setting is saved globally or per title and takes effect on the next
+launch. CLI: `run TITLE --set video.render_scale=1.5`.
+
+1080p needs a build of the game made with this version or later. With an older build
+the choice is disabled, and a launch with it stops with a message to rebuild the game.
+A new choice is added to `RESOLUTIONS` in `anyps3_manager/settings_text.py` and to the
+runtime's table `graphics_render_scales` in `anyps3/rsx_vk_graphics.py`.
 
 A build containing render-scale support is required; older builds disable this
 setting. Scaling preserves native guest readback and adds higher-resolution

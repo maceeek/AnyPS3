@@ -5,10 +5,12 @@ depend on this machine.
 """
 
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
 from anyps3_manager import settings
+from anyps3_manager.capabilities import environment_reads
 from anyps3_manager.cpu_layout import describe, layout, parse_cpus
 from anyps3_manager.settings_text import TEXT
 
@@ -101,9 +103,13 @@ class SettingsTextTests(unittest.TestCase):
             self.assertGreaterEqual(spec["advanced"], settings.FIELDS[key]["advanced"], key)
 
     def test_no_resolution_is_offered_that_the_runtime_refuses(self):
-        # ANYPS3_RENDER_SCALE accepts whole numbers 1 to 4; 1080p would be 1.5.
         labels = settings.schema()["video.render_scale"]["choice_labels"]
-        self.assertEqual(labels, {"1": "Native (720p)", "2": "1440p", "3": "4K (2160p)", "4": "2880p"})
+        self.assertEqual(labels, {"1": "Native (720p)", "1.5": "1080p", "2": "1440p", "3": "4K (2160p)", "4": "2880p"})
+        source = (Path(__file__).resolve().parents[2]/"anyps3/rsx_vk_graphics.py").read_text()
+        table = re.search(r"graphics_render_scales\[\]=\{(.*?)\};", source).group(1)
+        self.assertEqual(set(re.findall(r'"([^"]+)"', table)), set(labels))
+        # What a build of this source publishes: every offered choice is available.
+        self.assertEqual(settings.schema(environment_reads(source))["video.render_scale"]["unavailable_choices"], [])
 
 
 if __name__ == "__main__":

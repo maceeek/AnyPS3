@@ -12,8 +12,10 @@ Multi-sample surfaces: the visual image is the surface rendered at S times the
 extent, so its flattened sample grid has column G=X*nx+sample. Native grid texel
 g covers visual grid columns g*S..g*S+S-1, i.e. visual pixels g*S/nx.. of every
 plane when S is a multiple of nx (and ny). Equal sample layouts with such a scale
-copy those whole-pixel blocks of every plane; a sample-count change (or an odd
-scale with MSAA) has no block form and keeps the native reconstruction.
+copy those whole-pixel blocks of every plane; a sample-count change (or scale 3
+with MSAA) has no block form and keeps the native reconstruction. At scale 3/2 a
+grid texel is not a whole number of visual pixels; a run then covers the visual
+pixels whose centres lie in it, at most half a visual pixel beside its source.
 Regions are returned in visual-image units.
 """
 MEMBERS = r'''
@@ -24,10 +26,10 @@ MEMBERS = r'''
         std::weak_ptr<Surface::ReadbackPlan> from,to;std::array<unsigned,14> key{};
         std::vector<VisualHistoryPair> pairs;
         std::vector<unsigned> from_words,to_words; // geometry only: no host pointers, GPU resources or guest pixels
-        std::shared_ptr<const std::vector<VkImageCopy>> regions;std::uint64_t texels=0,clock=0;bool complete=false;
+        std::shared_ptr<const std::vector<VkImageCopy>> regions;std::uint64_t texels=0,covered=0,clock=0;bool complete=false;
         std::uint64_t bytes=0;
     };
-    struct VisualHistoryUse {std::shared_ptr<const std::vector<VkImageCopy>> regions;std::uint64_t texels=0;bool complete=false;};
+    struct VisualHistoryUse {std::shared_ptr<const std::vector<VkImageCopy>> regions;std::uint64_t texels=0,covered=0;bool complete=false;};   // covered: companion pixels written
     std::vector<VisualHistoryPlan> visual_history_plans;std::uint64_t visual_history_clock=0,visual_history_plan_bytes=0;
     static constexpr std::uint64_t visual_history_plan_budget=64u<<20;
     std::uint64_t visual_history_structural_hits=0;
@@ -43,7 +45,7 @@ MEMBERS = r'''
         static const bool enabled=[]{const char* v=std::getenv("ANYPS3_RENDER_SCALE_HISTORY");
             if(v && std::strcmp(v,"0") && std::strcmp(v,"1"))throw std::runtime_error("ANYPS3_RENDER_SCALE_HISTORY must be 0 or 1");
             return !v || !std::strcmp(v,"1");}();
-        if(!enabled || vk.graphics_render_scale<2 || !from.image || !from.image->visual || pairs.empty())return {};
+        if(!enabled || !vk.graphics_render_scale.on() || !from.image || !from.image->visual || pairs.empty())return {};
         const bool rgba_compatible=(from.image->format==VK_FORMAT_R8G8B8A8_SRGB && format==VK_FORMAT_R8G8B8A8_UNORM) ||
             (format==VK_FORMAT_R8G8B8A8_SRGB && from.image->format==VK_FORMAT_R8G8B8A8_UNORM);
         if(from.format!=to.format || from.depth!=to.depth || from.target.bpp!=to.target.bpp || from.target.bpp%4 || from.target.bpp>16 ||
@@ -64,19 +66,18 @@ MEMBERS = r'''
             const bool same_owner=plan.from.lock()==from.readback && plan.to.lock()==to.readback;
             if(!same_owner && (!structural || plan.from_words!=from.readback->words || plan.to_words!=to.readback->words))continue;
             if(!same_owner){++visual_history_structural_hits;plan.from=from.readback;plan.to=to.readback;}
-            plan.clock=++visual_history_clock;++visual_history_plan_hits;return {plan.regions,plan.texels,plan.complete};}
+            plan.clock=++visual_history_clock;++visual_history_plan_hits;return {plan.regions,plan.texels,plan.covered,plan.complete};}
         ++visual_history_plan_misses;
         // Walk logically contiguous word segments of both tables (one guest
         // row of whole texels each) and emit a texel run per sample phase:
         // O(words) compares, no per-texel division or dense texel map.
         const auto& a=from.readback->words;const auto& c=to.readback->words;
-        const std::uint64_t texels=std::uint64_t(to.width)*to.height*to.samples;
         const unsigned bpp=from.target.bpp,fp=from.target.pitch,tp=to.target.pitch;
         const unsigned fnx=from.samples>1?2u:1u,fny=from.samples==4?2u:1u,tnx=to.samples>1?2u:1u,tny=to.samples==4?2u:1u;
         const std::uint64_t frow=std::uint64_t(from.width)*fnx*bpp,trow=std::uint64_t(to.width)*tnx*bpp;
-        const unsigned scale=vk.graphics_render_scale;
+        const auto& scale=vk.graphics_render_scale;
         // grid: equal multi-sample layouts copy flattened grid runs (see module note).
-        const bool grid=(tnx>1 || tny>1) && tnx==fnx && tny==fny && scale%tnx==0 && scale%tny==0;
+        const bool grid=(tnx>1 || tny>1) && tnx==fnx && tny==fny && (scale.den>1 || (scale.num%tnx==0 && scale.num%tny==0));
         if((tnx>1 || tny>1 || fnx>1 || fny>1) && !grid){++visual_history_rejects;return {};}
         static const bool compact=[]{const char* v=std::getenv("ANYPS3_RSX_HISTORY_COMPACT_RUNS");
             if(v && std::strcmp(v,"0") && std::strcmp(v,"1"))throw std::runtime_error("ANYPS3_RSX_HISTORY_COMPACT_RUNS must be 0 or 1");
@@ -126,20 +127,33 @@ MEMBERS = r'''
         // distinct destination texels. Merge rows where both sides advance.
         std::sort(runs.begin(),runs.end(),[](const Run& l,const Run& r){return l.k<r.k;});
         auto plan=std::make_shared<std::vector<VkImageCopy>>();usable=usable && mapped!=0;
+        // Companion pixels of a grid range [at,at+count): those whose centre lies in it (NativeVulkan::graphics_raster_edge). Whole-number
+        // scales give exact blocks. At 3/2 the two sides of one run can round differently: a destination pixel left over repeats the
+        // last source pixel of the run (the same native texel or its neighbour), so no pixel of a mapped texel stays unwritten.
+        struct Piece {unsigned to,from,count;};
+        auto pieces=[](std::vector<Piece>& out,unsigned to_at,unsigned from_at,unsigned count,unsigned to_grid,unsigned to_size,unsigned from_grid,unsigned from_size){
+            const auto edge=[](unsigned x,unsigned native,unsigned raster){return NativeVulkan::graphics_raster_edge(x,native,raster);};
+            out.clear();const unsigned d0=edge(to_at,to_grid,to_size),d1=edge(to_at+count,to_grid,to_size),s0=edge(from_at,from_grid,from_size),s1=edge(from_at+count,from_grid,from_size);
+            const unsigned both=std::min(d1-d0,s1-s0);if(both)out.push_back({d0,s0,both});
+            const unsigned last=s1>s0?s1-1:unsigned(std::min<std::uint64_t>((2*std::uint64_t(from_at)+1)*from_size/(2*std::uint64_t(from_grid)),from_size-1));
+            for(unsigned d=d0+both;d<d1;++d)out.push_back({d,last,1});};
+        const unsigned tw=scale.extent(to.width),th=scale.extent(to.height),fw=scale.extent(from.width),fh=scale.extent(from.height);
+        std::vector<Piece> across,down;std::uint64_t covered=0;
         for(std::size_t i=0;i<runs.size() && usable;){
             const auto& f=runs[i].k;std::size_t j=i+1;unsigned rows=runs[i].rows;
             while(j<runs.size() && std::equal(f.begin(),f.begin()+5,runs[j].k.begin()) && runs[j].k[5]==f[5]+rows && runs[j].k[6]==f[6]+rows){rows+=runs[j].rows;++j;}
-            for(unsigned plane=0;plane<tnx*tny;++plane){
+            pieces(across,f[1],f[4],f[2],to.width*tnx,tw,from.width*fnx,fw);pieces(down,f[5],f[6],rows,to.height*tny,th,from.height*fny,fh);
+            for(unsigned plane=0;plane<tnx*tny;++plane)for(const auto& y:down)for(const auto& x:across){
                 VkImageCopy r{};r.srcSubresource={0,0,plane,1};r.dstSubresource={0,0,plane,1};
-                r.srcOffset={int(f[4]*scale/fnx),int(f[6]*scale/fny),0};r.dstOffset={int(f[1]*scale/tnx),int(f[5]*scale/tny),0};
-                r.extent={f[2]*scale/tnx,rows*scale/tny,1};plan->push_back(r);}
+                r.srcOffset={int(x.from),int(y.from),0};r.dstOffset={int(x.to),int(y.to),0};
+                r.extent={x.count,y.count,1};plan->push_back(r);covered+=std::uint64_t(x.count)*y.count;}
             if(plan->size()>65536)usable=false;
             i=j;
         }
         VisualHistoryPlan entry;entry.from=from.readback;entry.to=to.readback;entry.key=key;entry.clock=++visual_history_clock;
         entry.pairs=pairs;
-        if(usable){entry.regions=std::move(plan);entry.texels=mapped;entry.complete=mapped==texels;}
-        const VisualHistoryUse use{entry.regions,entry.texels,entry.complete};
+        if(usable){entry.regions=std::move(plan);entry.texels=mapped;entry.covered=covered;entry.complete=covered==std::uint64_t(tw)*th*to.samples;}
+        const VisualHistoryUse use{entry.regions,entry.texels,entry.covered,entry.complete};
         entry.bytes=sizeof(entry)+entry.pairs.capacity()*sizeof(VisualHistoryPair)+
             (entry.regions?entry.regions->capacity()*sizeof(VkImageCopy):0);
         if(structural && entry.bytes<=visual_history_plan_budget && (a.size()+c.size())*sizeof(unsigned)<=visual_history_plan_budget-entry.bytes){

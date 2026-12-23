@@ -40,19 +40,25 @@ public:
         VkRect2D scissor{};
         bool logic_enable=false;VkLogicOp logic=VK_LOGIC_OP_COPY;
     };
+    // First pixel of a `raster`-sized axis whose centre has a guest coordinate >= x (guest size `native`). A guest range [begin,end)
+    // covers exactly the pixels edge(begin)..edge(end)-1, also at fractional ratios; x is clipped to the axis before multiplying.
+    static unsigned graphics_raster_edge(std::uint64_t x,unsigned native,unsigned raster){
+        x=std::min<std::uint64_t>(x,native);
+        return unsigned((2*x*raster+native-1)/(2*std::uint64_t(native)));
+    }
+    // raster_scale_ of the shaders, which divide gl_FragCoord by it. At 3/2 every third pixel centre lies exactly on a guest pixel
+    // boundary and SPIR-V division may be off by 2.5 ULP to either side. A ratio smaller by 2^-20 puts such a centre into the guest pixel
+    // it begins, as graphics_raster_edge does. Whole ratios and rounded-up odd sizes have no centre on a boundary and are passed unchanged.
+    static float graphics_raster_ratio(unsigned raster,unsigned native){
+        const float ratio=float(raster)/native;return 2ull*raster==3ull*native?ratio*(1.f-0x1p-20f):ratio;
+    }
     static VkRect2D graphics_raster_scissor(const GraphicsState& s){
         if(!s.raster_width && !s.raster_height)return s.scissor;
         if(!s.width || !s.height || !s.raster_width || !s.raster_height ||
            s.width>INT32_MAX || s.height>INT32_MAX || s.raster_width>INT32_MAX || s.raster_height>INT32_MAX ||
            s.scissor.offset.x<0 || s.scissor.offset.y<0)
             throw std::runtime_error("invalid RSX visual raster extent/scissor");
-        // Include exactly the physical pixel centers whose guest coordinate
-        // lies in [begin,end). This also handles fractional resolution ratios
-        // and clips an overhanging guest scissor before multiplying.
-        auto edge=[](std::uint64_t x,unsigned native,unsigned raster){
-            x=std::min<std::uint64_t>(x,native);
-            return unsigned((2*x*raster+native-1)/(2*std::uint64_t(native)));
-        };
+        const auto edge=[](std::uint64_t x,unsigned native,unsigned raster){return graphics_raster_edge(x,native,raster);};
         const auto x=edge(unsigned(s.scissor.offset.x),s.width,s.raster_width),y=edge(unsigned(s.scissor.offset.y),s.height,s.raster_height);
         const auto right=edge(std::uint64_t(s.scissor.offset.x)+s.scissor.extent.width,s.width,s.raster_width);
         const auto bottom=edge(std::uint64_t(s.scissor.offset.y)+s.scissor.extent.height,s.height,s.raster_height);
@@ -736,7 +742,21 @@ public:
             check(vkCreateQueryPool(device,&qi,nullptr,&b->marks),"graphics mark timestamps");}
         return b;
     }
-    unsigned graphics_render_scale=1;
+    // Size of the visual companions relative to the guest's own images (ANYPS3_RENDER_SCALE), as a fraction.
+    struct RenderScale {
+        unsigned num=1,den=1;
+        bool on()const{return num>den;}
+        // Companion pixels along `n` native ones. Without an exact multiple (3/2 of an odd size) the last pixel is rounded up, so every
+        // native texel has a companion pixel; the raster ratio of such an image is its real one (raster size / guest size).
+        std::uint64_t extent(std::uint64_t n)const{return (n*num+den-1)/den;}
+        // Companion texels per native texel, rounded up, and native plus companion: for memory budgets only.
+        std::uint64_t area()const{return (num*num+den*den-1)/(den*den);}
+        std::uint64_t factor()const{return on()?1+area():1;}
+    };
+    RenderScale graphics_render_scale;
+    // The companion of `image` has the size graphics_image gave it.
+    bool graphics_visual_sized(const GraphicsImage& image)const{
+        return image.visual && image.visual->width==graphics_render_scale.extent(image.width) && image.visual->height==graphics_render_scale.extent(image.height);}
     bool graphics_visual_batch=true;
     static bool graphics_read_visual_batch(){
         const char* value=std::getenv("ANYPS3_RENDER_SCALE_BATCH");
@@ -747,11 +767,14 @@ public:
     std::uint64_t graphics_visual_draws=0,graphics_visual_native_copies=0,graphics_visual_host_invalidations=0;
     std::uint64_t graphics_visual_queued_total=0,graphics_visual_drains_total=0,graphics_visual_run_max=0;
     std::shared_ptr<GraphicsPipeline> graphics_paired_pipeline; // handed from a native draw to its visual half only
-    static unsigned graphics_read_render_scale(){
+    // The accepted values; the manager reads this table (anyps3_manager/capabilities.py) to know what a build can render.
+    static RenderScale graphics_read_render_scale(){
+        struct Name {const char* text;RenderScale scale;};
+        static const Name graphics_render_scales[]={{"1",{1,1}},{"1.5",{3,2}},{"2",{2,1}},{"3",{3,1}},{"4",{4,1}}};
         const char* value=std::getenv("ANYPS3_RENDER_SCALE");
-        if(!value)return 1;
-        if(value[0]<'1' || value[0]>'4' || value[1])throw std::runtime_error("ANYPS3_RENDER_SCALE must be an integer from 1 to 4");
-        return unsigned(value[0]-'0');
+        if(!value)return {};
+        for(const auto& n:graphics_render_scales)if(!std::strcmp(value,n.text))return n.scale;
+        throw std::runtime_error("ANYPS3_RENDER_SCALE must be 1, 1.5, 2, 3 or 4");
     }
     std::uint64_t graphics_image_creations=0,graphics_visual_rtt_fast=0;
     // visual_format: the visual companion's format when it differs from the native one (display-only images whose visual
@@ -773,11 +796,11 @@ public:
         barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.image=image->image;barrier.subresourceRange={aspect,0,1,0,layers};barrier.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
         vkCmdPipelineBarrier(b.command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,1,&barrier);
         b.pins.push_back(image);
-        if(pair && graphics_render_scale>1){
-            const auto scale=graphics_render_scale;
-            if(w>graphics_properties.limits.maxImageDimension2D/scale || h>graphics_properties.limits.maxImageDimension2D/scale)
+        if(pair && graphics_render_scale.on()){
+            const auto vw=graphics_render_scale.extent(w),vh=graphics_render_scale.extent(h);
+            if(vw>graphics_properties.limits.maxImageDimension2D || vh>graphics_properties.limits.maxImageDimension2D)
                 throw std::runtime_error("RSX visual image exceeds device limit");
-            image->visual=graphics_image(b,visual_format!=VK_FORMAT_UNDEFINED?visual_format:f,w*scale,h*scale,layers,depth,false);
+            image->visual=graphics_image(b,visual_format!=VK_FORMAT_UNDEFINED?visual_format:f,unsigned(vw),unsigned(vh),layers,depth,false);
             // Parent cache accounting includes the paired allocation. Batch
             // pins may conservatively count it again; never undercount it.
             image->memory_bytes+=image->visual->memory_bytes;
@@ -960,10 +983,10 @@ public:
         // One word per texel keeps the scaled layout: the visual companion is
         // reinterpreted the same way after the native bytes (16-byte aligned).
         // Several words per texel would interleave subpixels; those rebuild.
-        const bool visual=words==1 && source->visual && result->visual && graphics_render_scale>1;
+        const bool visual=words==1 && source->visual && result->visual && graphics_render_scale.on();
         const bool skip_native=visual && graphics_lazy_native() && source->native_stale;
         if(!skip_native)graphics_native_sync(b,source.get());
-        const auto visual_at=(bytes+15)&~UINT64_C(15),total=visual && !graphics_visual_aspect_draws()?visual_at+bytes*graphics_render_scale*graphics_render_scale:bytes;
+        const auto visual_at=(bytes+15)&~UINT64_C(15),total=visual && !graphics_visual_aspect_draws()?visual_at+std::uint64_t(source->visual->width)*source->visual->height*source->layers*bpp:bytes;
         // A device-local transfer buffer permits byte-preserving depth/color
         // reinterpretation without an illegal cross-aspect vkCmdCopyImage,
         // normalized float reconstruction or any host-visible staging/read.
@@ -1082,8 +1105,7 @@ public:
             const std::vector<VkImageCopy>& regions,std::uint64_t texels){b.sync();
         if(regions.empty())return;
         graphics_ms_planes(b,from.get());graphics_ms_planes(b,to.get());
-        if(!from->visual || !to->visual || from->depth!=to->depth || from->visual->width!=from->width*graphics_render_scale ||
-           to->visual->width!=to->width*graphics_render_scale || from->visual->height!=from->height*graphics_render_scale || to->visual->height!=to->height*graphics_render_scale)
+        if(from->depth!=to->depth || !graphics_visual_sized(*from) || !graphics_visual_sized(*to))
             throw std::runtime_error("RSX visual history pair mismatch");
         const bool rgba_compatible=(from->format==VK_FORMAT_R8G8B8A8_SRGB && to->format==VK_FORMAT_R8G8B8A8_UNORM) ||
             (to->format==VK_FORMAT_R8G8B8A8_SRGB && from->format==VK_FORMAT_R8G8B8A8_UNORM);
@@ -1301,7 +1323,8 @@ public:
     // The paired mode draws every guest draw twice: into the native images and into their visual companions. Here a paired draw,
     // clear or copy is executed for the companions only and marks the native image stale. The companion is always current, so whatever
     // needs native texels (readback, alias rebind, a draw without a visual half, an occlusion-counted draw) first rebuilds them:
-    // native texel (x,y) of plane n = companion texel (x*S+S/2,y*S+S/2) of plane n. Guest-visible pixels are then the
+    // native texel (x,y) of plane n = the companion texel under its centre, floor((x+.5)*S), of plane n (at every S >= 1 a texel
+    // uploaded into the companion comes back unchanged). Guest-visible pixels are then the
     // higher-resolution rendering sampled at native positions, not bit-identical to scale 1; the paired mode keeps that property.
     static bool graphics_lazy_native(){static const bool value=[]{const char* v=std::getenv("ANYPS3_RENDER_SCALE_LAZY_NATIVE");
             if(v && std::strcmp(v,"0") && std::strcmp(v,"1")){throw std::runtime_error("invalid ANYPS3_RENDER_SCALE_LAZY_NATIVE");}
@@ -1602,7 +1625,7 @@ public:
             // geometry by .5-P. Do not translate the viewport: negative viewport
             // origins need a Vulkan 1.1 extension. VS subtracts this offset in
             // clip coordinates.
-            GraphicsPush push{float(s.width),float(s.height),positions[layer][0]-.5f,positions[layer][1]-.5f,layer,layered?s.samples:1u,{}, {float(raster_width)/s.width,float(raster_height)/s.height}};
+            GraphicsPush push{float(s.width),float(s.height),positions[layer][0]-.5f,positions[layer][1]-.5f,layer,layered?s.samples:1u,{}, {graphics_raster_ratio(raster_width,s.width),graphics_raster_ratio(raster_height,s.height)}};
             for(unsigned n=0;n<4;++n){push.shifts[2*n]=positions[n][0]-.5f;push.shifts[2*n+1]=positions[n][1]-.5f;}
             if(ms_mode){push.x=push.y=0;for(auto& v:push.shifts)v=0;}   // pixel-centre geometry: the hardware samples the 2x locations
             if(defer_planes && layer){plane_fb[layer]=framebuffer;deferred.push[layer]=push;continue;}
@@ -1677,7 +1700,7 @@ public:
                        const std::shared_ptr<GraphicsImage>& depth,const std::string& vs,const std::string& fs,
                        const std::vector<unsigned>& data,unsigned vertices,const std::array<std::array<float,2>,4>& positions,
                        float bias_constant,float bias_slope,float min_bounds,float max_bounds,const std::array<std::shared_ptr<GraphicsImage>,20>& textures,unsigned first_vertex,std::uint64_t at,const std::array<std::shared_ptr<GraphicsBuffer>,16>& raw_textures,const std::shared_ptr<const std::string>& vs_owner,const std::shared_ptr<const std::string>& fs_owner,const std::uint8_t* tail,std::uint64_t tail_bytes,bool layered_ok,std::shared_ptr<GraphicsPipeline> paired,bool counted=false){
-        auto scaled=s;scaled.visual_count=counted;scaled.visual_pass=true;scaled.raster_width=s.width*graphics_render_scale*s.raster_grid;scaled.raster_height=s.height*graphics_render_scale*s.raster_grid;
+        auto scaled=s;scaled.visual_count=counted;scaled.visual_pass=true;scaled.raster_width=graphics_render_scale.extent(std::uint64_t(s.width)*s.raster_grid);scaled.raster_height=graphics_render_scale.extent(std::uint64_t(s.height)*s.raster_grid);
         std::array<std::shared_ptr<GraphicsImage>,4> visual_colors{};
         for(unsigned i=0;i<s.colors;++i){if(!colors[i] || !colors[i]->visual)throw std::runtime_error("RSX missing visual color companion");visual_colors[i]=colors[i]->visual;}
         if(depth && !depth->visual)throw std::runtime_error("RSX missing visual depth companion");
@@ -1696,8 +1719,8 @@ public:
                        float bias_constant=0,float bias_slope=0,float min_bounds=0,float max_bounds=1,const std::array<std::shared_ptr<GraphicsImage>,20>& textures={},unsigned first_vertex=0,std::uint64_t reuse=UINT64_MAX,const std::array<std::shared_ptr<GraphicsBuffer>,16>& raw_textures={},const std::shared_ptr<const std::string>& vs_owner={},const std::shared_ptr<const std::string>& fs_owner={},const std::uint8_t* tail=nullptr,std::uint64_t tail_bytes=0,bool layered_ok=false){
         gpu_warm_drawn=true;
         // Lazy native images: a paired draw is executed for the companions only (skip_native), including its occlusion queries (the
-        // counts are divided by S*S at collection). Every other native draw needs current native attachments and inputs.
-        const bool native_half=!s.visual_pass && !s.raster_width && graphics_render_scale>1;
+        // counts are divided by S*S at collection, rounded up). Every other native draw needs current native attachments and inputs.
+        const bool native_half=!s.visual_pass && !s.raster_width && graphics_render_scale.on();
         const bool skip_native=native_half && graphics_lazy_native() && (s.scale_visual || s.visual_external);
         if(s.raster_grid!=1 && !s.visual_pass && !skip_native)throw std::runtime_error("RSX sample-grid draw without a lazy native image");
         if(native_half && !skip_native && graphics_lazy_native()){
@@ -1800,7 +1823,7 @@ public:
         if(s.visual_pass){++graphics_visual_draws;(reuse==UINT64_MAX?b.visual_status_offsets:b.paired_status_offsets).push_back(at+28);}else ++graphics_draws;
         const bool asynchronous=draw_recorder && !b.inline_draws && !b.queries && !b.marks && !graphics_gpu_loop();
         std::optional<DrawJob> inline_job;DrawJob* job=asynchronous?&recorder_slot():&inline_job.emplace();
-        const bool pair=!s.visual_pass && !s.raster_width && s.scale_visual && graphics_render_scale>1;
+        const bool pair=!s.visual_pass && !s.raster_width && s.scale_visual && graphics_render_scale.on();
         if(pair)paired=pipeline;
         job->batch=&b;job->pipeline=std::move(pipeline);job->ms_pipeline=std::move(ms_pipeline);job->s=s;
         for(unsigned i=0;i<4;++i)job->colors[i]=i<s.colors?colors[i].get():nullptr;   // only the attachments are pinned (and read)
@@ -1809,7 +1832,7 @@ public:
         job->query=query;job->passes=passes;job->layered=layered;job->multiview=multiview;job->defer_planes=defer_planes;job->at=at;job->range=range;
         job->indexed=data.size()>15 && data[15]==1;job->index_offset=job->indexed?std::uint64_t(data[13])*4:0;
         if(asynchronous){b.pending_jobs.fetch_add(1,std::memory_order_relaxed);recorder_publish();}else{recorder_queue_order();graphics_record_draw(*job);}
-        if(!s.visual_pass && !s.raster_width && graphics_render_scale>1 && !s.visual_external){
+        if(!s.visual_pass && !s.raster_width && graphics_render_scale.on() && !s.visual_external){
             if(s.scale_visual){
                 graphics_draw_visual_half(b,s,colors,depth,vs,fs,data,vertices,positions,bias_constant,bias_slope,min_bounds,max_bounds,textures,first_vertex,at,raw_textures,vs_owner,fs_owner,tail,tail_bytes,layered_ok,std::move(paired));
             }else{
@@ -2072,30 +2095,30 @@ public:
             // whatever this batch holds into run totals so each count is reported exactly once.
             graphics_visual_queued_total+=b.visual_queued;graphics_visual_drains_total+=b.visual_drains;graphics_visual_run_max=std::max(graphics_visual_run_max,b.visual_run_max);
             b.visual_queued=b.visual_drains=b.visual_run_max=0;
-            if(b.frames && graphics_render_scale>1 && graphics_profile_frames%120==0)
-                std::fprintf(stderr,"PERF RENDER_SCALE scale=%u visual_draws=%llu native_copies=%llu host_invalidations=%llu queued=%llu drains=%llu max_run=%llu history_copies=%llu history_texels=%llu\n",graphics_render_scale,(unsigned long long)graphics_visual_draws,(unsigned long long)graphics_visual_native_copies,(unsigned long long)graphics_visual_host_invalidations,(unsigned long long)graphics_visual_queued_total,(unsigned long long)graphics_visual_drains_total,(unsigned long long)graphics_visual_run_max,(unsigned long long)graphics_visual_history_copies,(unsigned long long)graphics_visual_history_texels);
+            if(b.frames && graphics_render_scale.on() && graphics_profile_frames%120==0)
+                std::fprintf(stderr,"PERF RENDER_SCALE scale=%g visual_draws=%llu native_copies=%llu host_invalidations=%llu queued=%llu drains=%llu max_run=%llu history_copies=%llu history_texels=%llu\n",double(graphics_render_scale.num)/graphics_render_scale.den,(unsigned long long)graphics_visual_draws,(unsigned long long)graphics_visual_native_copies,(unsigned long long)graphics_visual_host_invalidations,(unsigned long long)graphics_visual_queued_total,(unsigned long long)graphics_visual_drains_total,(unsigned long long)graphics_visual_run_max,(unsigned long long)graphics_visual_history_copies,(unsigned long long)graphics_visual_history_texels);
             if(b.frames && graphics_profile_frames%120==0 && gpu_warm)std::fprintf(stderr,"PERF GPU_WARM dispatches=%llu busy_ns=%llu\n",(unsigned long long)gpu_warm->dispatches.load(std::memory_order_relaxed),(unsigned long long)gpu_warm->busy_ns.load(std::memory_order_relaxed));
-            if(b.frames && graphics_render_scale>1 && graphics_profile_frames%120==0 && graphics_lazy_native()){
+            if(b.frames && graphics_render_scale.on() && graphics_profile_frames%120==0 && graphics_lazy_native()){
                 std::fprintf(stderr,"PERF LAZY_NATIVE skips=%llu unscaled_draws=%llu syncs=%llu sync_texels=%llu sites=",(unsigned long long)graphics_native_skips,(unsigned long long)graphics_native_unscaled,(unsigned long long)graphics_native_syncs,(unsigned long long)graphics_native_sync_texels);
                 for(auto n:graphics_native_sync_sites)std::fprintf(stderr,"%llu,",(unsigned long long)n);
                 std::fputc('\n',stderr);}
-            if(b.frames && graphics_render_scale>1 && graphics_profile_frames%120==0 && graphics_visual_msaa()){
+            if(b.frames && graphics_render_scale.on() && graphics_profile_frames%120==0 && graphics_visual_msaa()){
                 std::fprintf(stderr,"PERF RENDER_SCALE_MSAA_WHY");for(unsigned n=0;n<67;++n)if(graphics_ms_why[n])std::fprintf(stderr," %u:%llu",n,(unsigned long long)graphics_ms_why[n]);
                 for(const auto& [f,n]:graphics_ms_rejected_formats)std::fprintf(stderr," formats(%u,%u):%llu",f[0],f[1],(unsigned long long)n);
                 std::fputc('\n',stderr);}
-            if(b.frames && graphics_render_scale>1 && graphics_profile_frames%120==0 && graphics_visual_msaa())
+            if(b.frames && graphics_render_scale.on() && graphics_profile_frames%120==0 && graphics_visual_msaa())
                 std::fprintf(stderr,"PERF RENDER_SCALE_MSAA images=%llu clears=%llu draws=%llu plane_draws=%llu expands=%llu bit_expands=%llu loads=%llu\n",(unsigned long long)graphics_ms_images.load(),(unsigned long long)graphics_ms_clears.load(),
                     (unsigned long long)graphics_ms_draws.load(),(unsigned long long)graphics_ms_plane_draws.load(),(unsigned long long)graphics_ms_expands.load(),(unsigned long long)graphics_ms_bit_expands.load(),(unsigned long long)graphics_ms_loads.load());
-            if(b.frames && graphics_render_scale>1 && graphics_profile_frames%120==0){std::string line="PERF RENDER_SCALE_WORK frames="+std::to_string(graphics_profile_frames);
+            if(b.frames && graphics_render_scale.on() && graphics_profile_frames%120==0){std::string line="PERF RENDER_SCALE_WORK frames="+std::to_string(graphics_profile_frames);
                 for(unsigned k=0;k<WorkCount;++k){line+=' ';line+=graphics_work_names[k];line+='=';line+=std::to_string(graphics_work_value(k));}
                 static const char* const site_names[]={"none","tex_upload","surface_copy","transfer","unpack","pack","aspect","decode","raw_buffer","device_upload","predicate","present","clear","device_copies","visual"};
                 for(unsigned k=0;k<SiteCount;++k)if(const auto n=graphics_site_work()[2*k].load(std::memory_order_relaxed)){line+=" site_";line+=site_names[k];line+='=';line+=std::to_string(n);line+='/';line+=std::to_string(graphics_site_work()[2*k+1].load(std::memory_order_relaxed));}
                 std::fprintf(stderr,"%s\n",line.c_str());}
-            if(b.frames && graphics_render_scale>1 && graphics_profile_frames%120==0)for(const auto& r:graphics_visual_reasons)
+            if(b.frames && graphics_render_scale.on() && graphics_profile_frames%120==0)for(const auto& r:graphics_visual_reasons)
                 std::fprintf(stderr,"PERF RENDER_SCALE_SYNC reason=%s count=%llu pixels=%llu\n",r.name.c_str(),(unsigned long long)r.count,(unsigned long long)r.pixels);
             b.visibility.resize(b.visibility_count);
             if(b.visibility_count)check(vkGetQueryPoolResults(device,b.occlusion,0,b.visibility_count,b.visibility.size()*8,b.visibility.data(),8,VK_QUERY_RESULT_64_BIT),"graphics visibility results");
-            for(std::size_t n=0;n<b.visibility_scaled.size();++n)if(b.visibility_scaled[n]){const std::uint64_t cell=std::uint64_t(graphics_render_scale)*graphics_render_scale;b.visibility[n]=(b.visibility[n]+cell-1)/cell;}   // nonzero stays nonzero
+            for(std::size_t n=0;n<b.visibility_scaled.size();++n)if(b.visibility_scaled[n]){const std::uint64_t cell=graphics_render_scale.num*graphics_render_scale.num,unit=graphics_render_scale.den*graphics_render_scale.den;b.visibility[n]=(b.visibility[n]*unit+cell-1)/cell;}   // nonzero stays nonzero
             return true;
         }catch(...){b.failed=true;throw;}
     }

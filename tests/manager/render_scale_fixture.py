@@ -33,7 +33,7 @@ def make_library(root, supported=True):
     program.chmod(0o700)
     (native/"program.elf").write_bytes(b"Synthetic fixture, not a guest ELF.\n")
     atomic_json(native.parent/"record.json", dict(status="built", synthetic=True,
-                available_env=["ANYPS3_RENDER_SCALE", "ANYPS3_PRESENT_MODE"] if supported else []))
+                available_env=["ANYPS3_RENDER_SCALE", "ANYPS3_RENDER_SCALE=1.5", "ANYPS3_PRESENT_MODE"] if supported else []))
     atomic_json(native.parent/"verification.json", dict(synthetic=True,
                 program_sha256=sha256(program), elf_sha256=sha256(native/"program.elf")))
     return lib

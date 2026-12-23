@@ -15,8 +15,8 @@ from PySide6.QtWidgets import QApplication, QComboBox, QPushButton
 from anyps3_gui.client import Client
 from anyps3_gui.settings import Settings
 from anyps3_manager import settings
-from anyps3_manager.storage import read_json
-from tests.manager.render_scale_fixture import SOURCE, TITLE, make_library
+from anyps3_manager.storage import atomic_json, read_json
+from tests.manager.render_scale_fixture import BUILD, SOURCE, TITLE, make_library
 
 
 class SettingsGuiTests(unittest.TestCase):
@@ -80,8 +80,8 @@ class SettingsGuiTests(unittest.TestCase):
     def test_scale_selection_persists_reopens_and_reaches_launched_child(self):
         widget = self.widget()
         editor = widget.editors["video.render_scale"]
-        self.assertEqual([editor.itemText(i) for i in range(editor.count())], ["Native (720p)", "1440p", "4K (2160p)", "2880p"])
-        self.assertEqual([editor.itemData(i) for i in range(editor.count())], [1, 2, 3, 4])
+        self.assertEqual([editor.itemText(i) for i in range(editor.count())], ["Native (720p)", "1080p", "1440p", "4K (2160p)", "2880p"])
+        self.assertEqual([editor.itemData(i) for i in range(editor.count())], [1, 1.5, 2, 3, 4])
         self.apply(widget, "video.render_scale", 2)
         stored = read_json(self.lib.title_dir(TITLE)/"settings.json")
         self.assertEqual(stored["video.render_scale"], 2)
@@ -100,6 +100,19 @@ class SettingsGuiTests(unittest.TestCase):
         self.assertEqual(child["ANYPS3_AUDIO_SINK"], "null")
         self.assertEqual(child["SDL_AUDIODRIVER"], "dummy")
         self.assertEqual(read_json(run_dir/"run.json")["settings"]["video.render_scale"], 2)
+
+    def test_1080p_is_stored_as_a_number_and_disabled_for_a_build_that_cannot_draw_it(self):
+        widget = self.widget()
+        self.apply(widget, "video.render_scale", 1.5)
+        self.assertEqual(read_json(self.lib.title_dir(TITLE)/"settings.json")["video.render_scale"], 1.5)
+        self.assertEqual(self.widget().editors["video.render_scale"].currentText(), "1080p")
+        build = self.lib.title_dir(TITLE)/"builds"/BUILD/"record.json"
+        record = read_json(build)
+        record["available_env"] = ["ANYPS3_RENDER_SCALE"]
+        atomic_json(build, record)
+        editor = self.widget().editors["video.render_scale"]
+        self.assertEqual([editor.model().item(i).isEnabled() for i in range(editor.count())], [True, False, True, True, True])
+        self.assertEqual(editor.itemText(1), "1080p – rebuild the game")
 
     def test_inherit_restores_global_scale_and_string_choices_remain_strings(self):
         settings.set_value(self.lib, "video.render_scale", 3)

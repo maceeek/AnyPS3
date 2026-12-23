@@ -19,9 +19,10 @@ class RenderScaleSettingsTests(unittest.TestCase):
 
     def test_typed_values_persist_and_inherit_without_changing_window_size(self):
         self.assertEqual(settings.effective(self.lib, TITLE)["video.render_scale"], 1)
-        for value in (1, 2, 3, 4):
+        for value in (1, 1.5, 2, 3, 4):
             settings.set_value(self.lib, "video.render_scale", value)
-            self.assertIs(type(read_json(self.lib.root/"settings.json")["video.render_scale"]), int)
+            saved = read_json(self.lib.root/"settings.json")["video.render_scale"]
+            self.assertEqual((type(saved), saved), (type(value), value))
         settings.set_value(self.lib, "video.render_scale", 2, TITLE)
         saved = read_json(self.lib.title_dir(TITLE)/"settings.json")
         self.assertEqual(saved, {"video.render_scale": 2})
@@ -37,7 +38,7 @@ class RenderScaleSettingsTests(unittest.TestCase):
 
     def test_invalid_values_do_not_change_saved_configuration(self):
         settings.set_value(self.lib, "video.render_scale", 2, TITLE)
-        for value in (0, 5, -1, 1.5, "2", True, None):
+        for value in (0, 5, -1, 1.25, 2.0, float("nan"), "2", "1.5", True, None):
             with self.subTest(value=value):
                 with self.assertRaises(ManagerError):
                     settings.set_value(self.lib, "video.render_scale", value, TITLE)
@@ -72,6 +73,34 @@ class RenderScaleSettingsTests(unittest.TestCase):
                 self.assertEqual(child["SDL_AUDIODRIVER"], "dummy")
                 self.assertEqual(result["exit_code"], 0)
                 self.assertEqual(read_json(run_dir/"run.json")["settings"]["video.render_scale"], 2)
+
+    def test_1080p_reaches_child_and_an_older_build_is_refused_before_anything_is_created(self):
+        settings.set_value(self.lib, "video.render_scale", 1.5, TITLE)
+        build = self.lib.title_dir(TITLE)/"builds"/BUILD/"record.json"
+        record = read_json(build)
+        runs_dir = self.lib.title_dir(TITLE)/"runs"
+        before = sorted(runs_dir.iterdir()) if runs_dir.exists() else []
+        record["available_env"] = ["ANYPS3_RENDER_SCALE"]   # A build whose runtime takes whole numbers only.
+        atomic_json(build, record)
+        with self.assertRaises(ManagerError) as refused:
+            runs.run(self.lib, TITLE, unscoped=True)
+        self.assertEqual(refused.exception.code, "rebuild-required")
+        self.assertIn("1080p", str(refused.exception))
+        self.assertEqual(sorted(runs_dir.iterdir()) if runs_dir.exists() else [], before)
+        record["available_env"] = ["ANYPS3_RENDER_SCALE", "ANYPS3_RENDER_SCALE=1.5"]
+        atomic_json(build, record)
+        with patch.dict(os.environ, SDL_AUDIODRIVER="dummy", ANYPS3_AUDIO_SINK="null"):
+            result = runs.run(self.lib, TITLE, unscoped=True)
+        child = json.loads((runs_dir/result["id"]/"stdout.log").read_text())
+        self.assertEqual(child["ANYPS3_RENDER_SCALE"], "1.5")
+
+    def test_schema_names_the_scales_a_build_cannot_draw(self):
+        def unavailable(available):
+            return settings.schema(available)["video.render_scale"]["unavailable_choices"]
+        self.assertEqual(unavailable(None), [])
+        self.assertEqual(unavailable([]), [])   # The whole setting is unavailable then.
+        self.assertEqual(unavailable(["ANYPS3_RENDER_SCALE"]), [1.5])
+        self.assertEqual(unavailable(["ANYPS3_RENDER_SCALE", "ANYPS3_RENDER_SCALE=1.5"]), [])
 
 
 if __name__ == "__main__":
