@@ -62,7 +62,7 @@ Overview as of 2026-11-01, checked against the code. A module's docstring is the
 
 - **`anyps3_manager`:** the CLI game library — import ISO, key setup, build jobs, launch, saves and pads.
 - **`anyps3_gui`:** a PySide6 wrapper around the manager.
-- Usage: [manager/README.md](manager/README.md); controller support: [manager/DUALSENSE.md](manager/DUALSENSE.md).
+- Installation: [installation.md](installation.md). Usage: [manager/README.md](manager/README.md); controller support: [manager/DUALSENSE.md](manager/DUALSENSE.md).
 
 ## Correctness rules
 

@@ -28,6 +28,7 @@ Older records (HIRES, HIRES2, the cloud rounds HIRES3–HIRES9 and HIRES9-PC) ar
 | Source provenance | [SOURCES.md](SOURCES.md) | actual paths, revisions, manual manifest, limitations |
 | Writing rules | [WORKFLOW.md](WORKFLOW.md) | status labels, evidence, durable handoff |
 
+User-facing summary of the state (tested areas, performance, known issues): [../status.md](../status.md).
 Code-level overview: [../architecture.md](../architecture.md) (RSX/Vulkan structure in [RSX.md](RSX.md));
 GUI/manager: [../manager/README.md](../manager/README.md), [../manager/DUALSENSE.md](../manager/DUALSENSE.md); brief history:
 [../menu-progress.md](../menu-progress.md).
