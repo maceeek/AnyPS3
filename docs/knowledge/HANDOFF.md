@@ -1,5 +1,11 @@
 # Handoff to the next instance
 
+## State — 2026-12-24 (PC)
+
+- **Level bot:** goal reached; second version 7 of 7 uninterrupted runs, 0–3 deaths ([record](experiments/2026-12-23-level-bot.md)). Branch `claude/level-bot`, **not committed**; commit and push only on request.
+- **Open:** one stop `unimplemented native RSX method 18688` (run u2, record above); slow way back at the flying debris; `--memory` without a gain.
+- **Rebuild GUI builds:** the step limit of 10^12 ended the game after about 25 min.
+
 ## State — 2026-12-23 (PC)
 
 - **1440p walk:** build 1068 **59.43 / 59.54 FPS** (99.5–99.6 % one-vblank) on the original route, so the 59.7 mean is missed. Read
