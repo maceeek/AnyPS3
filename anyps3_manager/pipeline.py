@@ -508,7 +508,7 @@ class Pipeline:
                 self.stage("translate", 2, 4)
                 self.command("translate", [root/"eboot/EBOOT.analysis.elf", "--firmware", firmware/"dev_flash/sys/external",
                     "--key-file", key_path(self.lib, "app"), "--profile", build/"profile.json",
-                    "--max-steps", "1000000000000", "-o", build/"bundle"], build/"logs/translate.log", settings, build/"source")
+                    "--max-steps", "1000000000000000000", "-o", build/"bundle"], build/"logs/translate.log", settings, build/"source")
                 self.stage("compile", 3, 4)
                 (build/"native").mkdir()
                 total = len([p for p in read_json(build/"bundle/units.json")["units"] if p.endswith(".cpp")])

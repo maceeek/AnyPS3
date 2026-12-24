@@ -251,12 +251,12 @@ static void directed(NativeVulkan& vk){
  std::puts("PASS directed control flow: loop sum, bool branch both ways, nested calls, divergent predicated call, backward target below the start");
 }
 // ---- error conditions ----
-static void expect_error(NativeVulkan& vk,NativeRsx& g,unsigned start,const char* what,std::uint32_t bools=0){
+static void expect_error(NativeVulkan& vk,NativeRsx& g,unsigned start,const char* what,std::uint32_t bools=0,unsigned flag=16|512){   // 512: flow control
  g.registers[0x1ff8]=bools;std::vector<std::array<Vec4,16>> in(2);
  bool cpu_threw=false;try{(void)run_vertex_program(g,start,in[0]);}catch(const std::runtime_error&){cpu_threw=true;}
  const auto gpu=run_gpu(vk,g,start,in,bools);
  if(!cpu_threw)throw std::runtime_error(std::string(what)+": test bug, the interpreter did not stop");
- if(gpu.gpu_rejected || gpu.flag!=16)throw std::runtime_error(std::string(what)+": GPU did not raise the error flag (rejected="+std::to_string(gpu.gpu_rejected)+" flag="+std::to_string(gpu.flag)+")");
+ if(gpu.gpu_rejected || gpu.flag!=flag)throw std::runtime_error(std::string(what)+": GPU did not raise the error flag (rejected="+std::to_string(gpu.gpu_rejected)+" flag="+std::to_string(gpu.flag)+")");
 }
 static void errors(NativeVulkan& vk){
  std::uint32_t r=3;
@@ -270,7 +270,7 @@ static void errors(NativeVulkan& vk){
   std::vector<Ins> p;p.push_back(brb(3,1,1));p.push_back(out(0,C(30)));p.push_back(out(1,C(1)));p.back().end=true;p.push_back(out(2,C(2)));p.back().end=true;put_all(g,p);
   std::vector<std::array<Vec4,16>> in(2);g.registers[0x1ff8]=2;(void)run_vertex_program(g,0,in[0]);   // branch taken: the interpreter never reads it
   const auto ok=run_gpu(vk,g,0,in,2);assert(!ok.gpu_rejected && ok.flag==0 && ok.outputs[1][2][0]==2.f);
-  expect_error(vk,g,0,"unwritten constant on the executed path",0);}
+  expect_error(vk,g,0,"unwritten constant on the executed path",0,16|64|30u<<16);}
  {NativeRsx g;set_constants(g,r,40);std::vector<Ins> p;p.push_back(bri(543));p.push_back(out(0,C(1)));p.back().end=true;put_all(g,p);   // pc 543 has no END: execution falls off the program
   put(g,543,alu(1,0,C(0)));
   expect_error(vk,g,0,"falling off the end of the program");}

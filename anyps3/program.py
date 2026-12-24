@@ -280,8 +280,9 @@ class Program:
         return files
 
     def _parts(self, max_steps: int, trace: bool = False) -> dict:
-        if not 1 <= max_steps <= 1_000_000_000_000:
-            raise AnyPS3Error("Runtime step limit must be between 1 and 1000000000000.")
+        # 10**18 is decades of play; the old maximum of 10**12 ended a normal game after about 25 minutes.
+        if not 1 <= max_steps <= 10**18:
+            raise AnyPS3Error("Runtime step limit must be between 1 and 1000000000000000000.")
         if self.process_entry:
             spu_core, spu_functions, spu_dispatch = generate_spu(self.spu_images, self.spu_overlays, self.spu_entry_digests)
         else:

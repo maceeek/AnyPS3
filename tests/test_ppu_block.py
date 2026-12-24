@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
+from anyps3.errors import AnyPS3Error
 from anyps3.program import compile_program
 from anyps3.prx import make_image
 from tests.test_anyps3 import BLR
@@ -28,6 +29,20 @@ class PpuBlockTests(unittest.TestCase):
                 run=subprocess.run([str(root/'test'),*arguments],env={**base,**environment},capture_output=True,text=True,timeout=10)
                 self.assertEqual(run.returncode,0,(arguments,run.stderr))
             return run
+
+    def test_budget_of_a_long_game(self):
+        """10**12 instructions are about 25 minutes of play: a game must run past them and the largest budget still stops exactly."""
+        words=[0x60000000]*70+[BLR]
+        image=make_image([(0x15000,5,struct.pack('>71I',*words)),(0x20000,6,struct.pack('>II',0x15000,0)+bytes(0x100))],entry=0x20000)
+        translated=compile_program(image,process_entry=True)
+        self.native(translated,r'''
+ {PpuState s;s.pc=0x15000;s.steps=UINT64_C(999999999990);anyps3_entry(s,false);assert(s.returned && s.steps==UINT64_C(1000000000061));}
+ {PpuState s;s.pc=0x15000;s.steps=UINT64_C(999999999999999997);bool failed=false;
+ try{anyps3_entry(s,false);}catch(const std::runtime_error& e){failed=std::string(e.what())=="execution step limit reached";}
+ assert(failed && !s.returned && s.pc==0x15000 && s.steps==UINT64_C(999999999999999997));}
+''',limit=10**18)
+        with self.assertRaises(AnyPS3Error):
+            translated.cpp(max_steps=10**18+1)
 
     def test_middle_target_blocked_syscall_fault_preemption_and_exact_steps(self):
         # Canonical instruction words; no expectations computed from the lifter.

@@ -191,7 +191,7 @@ Default root: `$XDG_DATA_HOME/anyps3` (`~/.local/share/anyps3`), configurable. I
 2. **Translate:**
 
    ```
-   python -P -m anyps3.build_game <eboot> --firmware <fw>/dev_flash/sys/external --key-file <appkey> --profile <snapshot profile> --max-steps 1000000000000 -o builds/<id>/bundle
+   python -P -m anyps3.build_game <eboot> --firmware <fw>/dev_flash/sys/external --key-file <appkey> --profile <snapshot profile> --max-steps 1000000000000000000 -o builds/<id>/bundle
    ```
 
    Run it in a scope with the build memory setting (current scripts: 12 GiB).
@@ -269,7 +269,7 @@ systemd-run --user --scope --unit=anyps3-<title>-<stamp> -p MemoryMax=<run.memor
 - **Diagnostic caps stop normal play.**
   - `ANYPS3_SPU_MAX_STEPS` defaults to 10 million instructions per SPU thread.
   - `ANYPS3_SLEEP_BUDGET_US` defaults to 5 s of total guest sleep (`services.py:380`).
-  - The measurement scripts override them with `1000000000000` and `300000000000`. The manager does the same and records it.
+  - The measurement scripts override them with `1000000000000000000` and `300000000000`. The manager does the same and records it (2026-12-24: raised from `1000000000000`, which stopped a normal game after about 25 minutes).
 
   The proper fix is an explicit "unlimited" value, or a play mode in the runtime, with a test.
 - **Window.** The SDL window is created hidden at 64×64 and sized by the runtime (`rsx_vk_present.py:42`). Closing it ends the run with an explicit error. No fullscreen or window-size option exists yet. A follow-up adds `ANYPS3_WINDOW_MODE=windowed|fullscreen|borderless` and an initial size.

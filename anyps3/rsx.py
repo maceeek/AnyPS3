@@ -88,6 +88,9 @@ static std::uint64_t rsx_graphics_held_poll(PpuState&);   // 0: no held flip; el
 static void rsx_flip_settle(PpuState&);
 static bool rsx_graphics_defer_report(PpuState&,std::uint64_t,unsigned,bool,bool);
 [[maybe_unused]] static bool rsx_graphics_scanout(PpuState& s,unsigned id,std::vector<std::uint8_t>* capture,bool present,unsigned* visual_width=nullptr,unsigned* visual_height=nullptr,bool count_frame=true);
+// Resident depth surfaces of the current frame (observation only, ANYPS3_FRAME_DEPTH): raw D16/D24 words, samples as consecutive layers.
+struct RsxDepthCapture {std::uint32_t width,height,samples,bits,offset,age;std::vector<std::uint8_t> data;};
+[[maybe_unused]] static std::vector<RsxDepthCapture> rsx_graphics_depth(PpuState& s);
 [[maybe_unused]] static bool rsx_graphics_present_pixels(PpuState& s,unsigned id,const std::vector<std::uint8_t>& rgba);
 #endif
 // FRAMETIME wave: page-synchronisation requests of other threads (SPU lanes, PPU faults) used to wait for the owner's whole FIFO run or
@@ -473,7 +476,7 @@ static bool rsx_graphics_flip_async(PpuState& s,unsigned id,std::uint64_t addres
     if(capture && (image->width!=buffer.width || image->height!=buffer.height || image->layers!=1))return false;
     const auto capture_image=image->visual?image->visual:image;
     if(capture && image->visual && NativeVulkan::graphics_visual_trace())std::fprintf(stderr,"RENDER_SCALE_CAPTURE frame=%u taint=%s\n",unsigned(s.rsx.captured_frames),session->vk.graphics_visual_taint_names(image->visual->visual_taint).c_str());
-    if(capture && s.rsx.captured_frames>=256)throw std::runtime_error("headless RSX capture budget exhausted (256 frames)");
+    if(capture)rsx_check_frame_budget(s.rsx.captured_frames);
     // The capture copy needs width*height*4 bytes of this batch's staging. Decide before defer_flip attaches the flip labels: submit
     // the preceding work and record the flip into a fresh batch, or take the synchronous capture path when even an empty batch is
     // too small (never "staging exhausted" in the middle of a deferred flip).
@@ -551,6 +554,30 @@ static bool rsx_graphics_flip_async(PpuState& s,unsigned id,std::uint64_t addres
     }
     if(!s.rsx.graphics_session)session->leave_fifo();
     return true;
+}
+// age 0 = the most recently used depth surface. Surfaces, their dirty state and guest memory stay unchanged.
+[[maybe_unused]] static std::vector<RsxDepthCapture> rsx_graphics_depth(PpuState& s){
+    auto* session=static_cast<rsxgraphics::Session*>(s.rsx.graphics_session?s.rsx.graphics_session:s.rsx.graphics_owner.get());
+    std::vector<RsxDepthCapture> result;if(!session)return result;
+    if(!s.rsx.graphics_session)session->enter_fifo();
+    session->flush(false,nullptr,0,"depth_capture");
+    struct Source {std::shared_ptr<NativeVulkan::GraphicsImage> image;std::uint64_t use;std::uint32_t offset;};
+    std::vector<Source> sources;
+    for(const auto& surface:session->surfaces)if(surface.depth && !surface.partial && surface.image)sources.push_back({surface.image,surface.last_use,std::uint32_t(surface.target.offset)});
+    std::stable_sort(sources.begin(),sources.end(),[](const Source& a,const Source& b){return a.use>b.use;});
+    for(const auto& source:sources){
+        const auto& image=*source.image;const auto bpp=rsxgraphics::image_bpp(image.format);
+        const auto bytes=std::uint64_t(image.width)*image.height*image.layers*bpp;
+        if(!session->ensure_upload_capacity(bytes+65536))throw std::runtime_error("RSX depth capture exceeds staging capacity");
+        if(!session->vk.graphics_space_fits(*session->batch,bytes))session->submit_async("capture_space");
+        const auto at=session->vk.graphics_transfer(*session->batch,source.image,VK_IMAGE_ASPECT_DEPTH_BIT,bpp);
+        session->vk.graphics_finish(*session->batch);
+        RsxDepthCapture out{image.width,image.height,image.layers,bpp==2?16u:24u,source.offset,std::uint32_t(result.size()),{}};out.data.resize(bytes);
+        std::memcpy(out.data.data(),static_cast<const char*>(session->batch->map)+at,bytes);
+        session->flush(false,nullptr,0,"depth_capture");result.push_back(std::move(out));
+    }
+    if(!s.rsx.graphics_session)session->leave_fifo();
+    return result;
 }
 // A scanout without a GPU-resident surface (CPU/SPU-written buffer, packed R32 scanout) is converted on the CPU
 // (rsx_display_pixels) and presented through the same Vulkan WSI window as GPU scanouts. A separate SDL renderer

@@ -62,7 +62,7 @@ class ProgramTests(unittest.TestCase):
             compile_program(im, max_instructions=1)
         result = compile_program(im, max_instructions=1, diagnostic=True)
         self.assertIn(0x10004, result.traps)
-        for value in (0, 1000000000001):
+        for value in (0, 10**18+1):
             with self.assertRaises(AnyPS3Error):
                 result.cpp(max_steps=value)
         with self.assertRaises(AnyPS3Error):

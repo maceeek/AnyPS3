@@ -1,6 +1,7 @@
 """Resident scaled depth and colour copies obey the guest memory and observer contract."""
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -219,7 +220,34 @@ static void filtered_case(){
  for(unsigned i=0;i<memory.size();++i)assert(m.load(0xc0200000+i*4,4)==memory[i]);
  session.flush(false);gpu.graphics_session=nullptr;std::printf("PASS filtered-owner copies=%u\n",copies);
 }
+// ANYPS3_FRAME_DEPTH reads every resident depth surface, newest first, and changes neither its ownership nor guest memory.
+static void capture_case(){
+ setenv("ANYPS3_RENDER_SCALE","2",1);
+ PpuState s;auto& m=s.memory;auto& gpu=s.rsx;gpu.local_size=0x800000;m.map(0xc0100000,0x20000,6,nullptr,0);
+ std::vector<std::uint8_t> fill(0x20000,0xa5);m.transfer(0xc0100000,fill.data(),fill.size(),true);
+ GuestMemory::RawPermit raw(m);assert(rsx_graphics_depth(s).empty());
+ gpu.renderer=std::make_unique<NativeVulkan>();auto& vk=*gpu.renderer;
+ rsxgraphics::Session session(vk,s);session.observe();gpu.graphics_session=&session;
+ auto put=[&](unsigned offset,unsigned w,unsigned h,unsigned samples,unsigned generation){
+  const unsigned pitch=w*4*(samples>1?2:1);auto image=session.bind(rsxdraw::bind_target(s,0xfeed0000,offset,pitch,w*(samples>1?2:1),h*(samples==4?2:1)),w,h,samples,2,true).image;
+  std::vector<std::uint32_t> words(w*h*samples);for(unsigned i=0;i<words.size();++i)words[i]=depth_word(i,offset>>16,generation);
+  vk.graphics_transfer(*session.batch,image,VK_IMAGE_ASPECT_DEPTH_BIT,4,words.data());
+  for(auto& surface:session.surfaces)if(surface.image==image)session.dirty_surface(surface);};
+ put(0x100000,32,16,1,3);put(0x110000,16,8,4,5);
+ (void)session.bind(rsxdraw::bind_target(s,0xfeed0000,0x118000,64,16,8),16,8,1,8,false);   // a colour surface is no depth source
+ for(unsigned round=0;round<2;++round){const auto depths=rsx_graphics_depth(s);assert(depths.size()==2);
+  const unsigned w[2]={16,32},h[2]={8,16},n[2]={4,1},at[2]={0x110000,0x100000},generation[2]={5,3};
+  for(unsigned k=0;k<2;++k){const auto& d=depths[k];assert(d.age==k && d.width==w[k] && d.height==h[k] && d.samples==n[k] && d.bits==24 && d.offset==at[k]);
+   assert(d.data.size()==std::size_t(w[k])*h[k]*n[k]*4);
+   for(unsigned i=0;i<d.data.size()/4;++i){std::uint32_t v;std::memcpy(&v,d.data.data()+i*4,4);assert((v&0xffffff)==depth_word(i,at[k]>>16,generation[k]));}}
+  unsigned dirty=0;for(const auto& surface:session.surfaces)dirty+=surface.depth && surface.dirty;assert(dirty==2);}
+ const auto path=std::filesystem::path(std::getenv("DEPTH_FILE"));const auto depth=rsx_graphics_depth(s)[1];rsx_depth_write(path,depth);
+ bool refused=false;try{rsx_depth_write(path,depth);}catch(const std::exception&){refused=true;}assert(refused);
+ session.flush(true);assert(m.load(0xc0100000,4)>>8==depth_word(0,0x10,3));
+ gpu.graphics_session=nullptr;std::printf("PASS depth capture\n");
+}
 int main(){try{setvbuf(stdout,nullptr,_IONBF,0);setenv("ANYPS3_RSX_FALLBACK_STATS","1",1);
+ capture_case();
  filtered_case();
  for(unsigned mode=0;mode<14;++mode)owner_case(mode);
  for(unsigned mode=0;mode<=wrong_bank;++mode)colour_case(mode);
@@ -240,11 +268,17 @@ class DepthOwnerTests(unittest.TestCase):
             env = dict(os.environ, SDL_AUDIODRIVER='dummy', ANYPS3_AUDIO_SINK='null', LP_NUM_THREADS='4',
                        VK_INSTANCE_LAYERS='VK_LAYER_KHRONOS_validation', VK_LAYER_VALIDATE_SYNC='1')
             env.pop('ANYPS3_AUDIO_AUDIBLE', None)
+            env['DEPTH_FILE'] = str(root / 'depth.bin')
             result = subprocess.run([str(root / 'test')], capture_output=True, text=True, env=env, timeout=300)
             output = result.stdout + result.stderr
             self.assertEqual(result.returncode, 0, output)
             self.assertNotIn('Validation Error', output)
             self.assertNotIn('Validation Warning', output)
+            self.assertEqual(result.stdout.count('PASS depth capture'), 1, output)
+            data = (root / 'depth.bin').read_bytes()
+            self.assertEqual(data[:8], b'APS3DEP1')
+            self.assertEqual(struct.unpack('<6I', data[8:32]), (32, 16, 1, 24, 0x100000, 1))
+            self.assertEqual([v & 0xffffff for v in struct.unpack('<512I', data[32:])], [(i * 65539 + 16 * 257 + 3 * 1234567) & 0xffffff for i in range(512)])
             self.assertEqual(result.stdout.count('PASS depth-owner'), 14, output)
             self.assertEqual(result.stdout.count('PASS colour-owner success'), 6, output)
             self.assertEqual(result.stdout.count('PASS colour-owner decline'), 3, output)
