@@ -23,6 +23,7 @@ template<class S> [[gnu::noinline,gnu::cold]] inline std::uint64_t ppu_load_slow
 }
 template<class S> [[gnu::noinline,gnu::cold]] inline void ppu_store_slow(S& s,std::uint64_t ea,unsigned size,std::uint64_t value){
     auto& m=s.memory;
+    if(__builtin_expect(m.store_watch.hit(ea,size),0)){m.inline_suspend();m.store_watch.before();}
     if(m.inline_view.active){std::uint8_t bytes[8];auto v=value;for(unsigned i=size;i--;){bytes[i]=static_cast<std::uint8_t>(v);v>>=8;}
         if(m.inline_medium_store(ea,size,bytes))return;}
     ++m.inline_counters.slow_stores;
@@ -54,6 +55,7 @@ template<class S> [[gnu::noinline,gnu::cold]] inline void ppu_read_bytes_slow(S&
 }
 template<class S> [[gnu::noinline,gnu::cold]] inline void ppu_write_bytes_slow(S& s,std::uint64_t ea,const std::uint8_t* in,unsigned n){
     auto& m=s.memory;
+    if(__builtin_expect(m.store_watch.hit(ea,n),0)){m.inline_suspend();m.store_watch.before();}
     if(m.inline_view.active && m.inline_medium_store(ea,n,in))return;
     ++m.inline_counters.slow_stores;
     m.inline_suspend();

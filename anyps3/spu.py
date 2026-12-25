@@ -1409,6 +1409,15 @@ static void spu_tag_update(NativeSpu::Thread& t,unsigned mode){
             if(spu_dma_history_on)spu_trace_dma(t,value==0xd0?"GETLLAR":value==0xb0?"PUTLLUC":"PUTLLC",address,local,128,0);
             return;
         }
+        // barrier 0xc0, mfceieio 0xc8, mfcsync 0xcc (CBEA v1.02 table 7-4, PDF p.60) order the queue's transfers and move no data.
+        // Every earlier command here is already complete, so a full fence is all that is left, except behind a stalled list:
+        // barrier waits for the whole queue, the other two for their own tag group.
+        if(value==0xc0 || value==0xc8 || value==0xcc){
+            const auto tag=t.dma[4];if(tag>31)throw std::runtime_error("invalid SPU MFC synchronization tag");
+            for(unsigned i=0;i<32;++i)if(t.stalled_lists[i].active && (value==0xc0 || i==tag))
+                throw std::runtime_error("SPU MFC synchronization queued behind a stalled list is not modeled");
+            std::atomic_thread_fence(std::memory_order_seq_cst);return;
+        }
         // DMA lists (Cell BE Handbook v1.1 19.4.4, PDF p.530): MFC_EAL holds the LS address of 8-byte
         // {LTS, LEAL} elements, MFC_Size the list size. Transfers complete synchronously and in order,
         // so the barrier/fence forms (b/f) are satisfied as for single transfers. LSZ/8 elements

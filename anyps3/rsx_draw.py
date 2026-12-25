@@ -420,11 +420,10 @@ static Vec4 vp_source(const std::array<std::uint32_t,4>& d,unsigned raw,unsigned
     else if(type==3){
         const unsigned base=(d[1]>>12)&1023;
         const unsigned c=d[3]&2?(base+unsigned(address[(d[0]>>24)&1][d[0]&3]))&511:base;
-        // Direct constant indices >=468 read zero on HW; indexed constants
-        // wrap at 512 and may reach an undocumented bank (RPCS3 GetSRC).
-        if((d[3]&2) && c>=468)throw std::runtime_error("RSX VP indexed constant reaches undocumented bank");
+        // Direct and relative indices >=468 read zero (RPCS3 GetSRC, _fetch_indexed_constant); relative ones wrap at 512.
         if(c<468)for(unsigned i=0;i<4;++i){
-            if(!gpu.transform_constants_written[c*4+i])throw std::runtime_error("RSX VP reads unwritten constant "+std::to_string(c));
+            // A relative read may pass the uploaded range (reset value 0, see rsx_vk_vertex.py); a direct one must be written.
+            if(!gpu.transform_constants_written[c*4+i] && !(d[3]&2))throw std::runtime_error("RSX VP reads unwritten constant "+std::to_string(c));
             v[i]=bits_float(gpu.transform_constants[c*4+i]);
         }
     }else throw std::runtime_error("invalid RSX VP source register type");
@@ -466,9 +465,8 @@ static VertexOut run_vertex_program(const NativeRsx& gpu,std::uint32_t start,con
             const unsigned tmp=scalar?stmp:vtmp;
             for(unsigned i=0;i<4;++i)if((maskbits&(8>>i)) && (!(d[0]&(1u<<13)) || pass[i])){
                 if(!scalar && vec==13){
-                    if(!std::isfinite(v[i]) || v[i]<-2147483648.f || v[i]>=2147483648.f)throw std::runtime_error("RSX VP address conversion out of range");
                     if(tmp>1 || (to_output && dst!=31))throw std::runtime_error("invalid RSX VP ARL destination");
-                    address[tmp][i]=int(std::floor(v[i]));continue;
+                    address[tmp][i]=std::isnan(v[i])?0:int(std::clamp(std::floor(v[i]),-2147483648.f,2147483520.f));continue;   // as rsx_vk_vertex.py
                 }
                 if(tmp==63 && (!to_output || (dst==31 && ((d[0]&(1u<<14)) || (d[0]&(1u<<29))))))cc[cc_index][i]=v[i];
                 if(to_output && dst!=31 && !(scalar && tmp!=63)){if(dst>15)throw std::runtime_error("RSX VP output register out of range");out.o[dst][i]=v[i];}

@@ -1,4 +1,4 @@
-# Current state — 2026-12-23
+# Current state — 2026-12-24
 
 This page is the whole current state. It keeps the last game measurement on the PC (HIRES10, 2026-12-23) and what is needed to continue.
 Older measurements are in the experiment records; everything before HIRES is in [../archive/](../archive/README.md).
@@ -17,6 +17,11 @@ Older measurements are in the experiment records; everything before HIRES is in 
 Boot, videos (START skips), `front_end` loading, title screen, the **original main menu** (~40 s with the fast menu), LOAD
 with the virtual pad and the first level `great_clock_a`, all through static PPU/SPU translation and the own Vulkan RSX
 (PC: Ryzen 9 9900X, RTX 4070 SUPER, Linux).
+- **First level completed** (2026-12-24): the autonomous [level bot](../../anyps3_bot/README.md) plays `great_clock_a` from start to end, first version 3 of 3
+  runs, second version 7 of 7 uninterrupted runs with 0–3 deaths instead of 5–7 (build 1086); the second level `zolar_forest` then runs. Third version: 7 of 7 ([record](experiments/2026-12-23-level-bot.md)).
+- **Rare stop 18688** (`unimplemented native RSX method`): cause found and fixed in build 1090/1091 ([record](experiments/2026-12-24-flight-recorder.md)); older builds still have it.
+  Since the fix 27 of 28 silent bot runs completed the level and the game never stopped (2026-12-25).
+- **Step limit:** builds up to 1084, including those made by the GUI, stop after about 25 min in the level. Fixed in the source; **rebuild**.
 - **1440p (scale 2) walking:** about 60 FPS, see the table below (1037: 43.1 / 43.2). The image is the game's 960×704 scene rendered at
   1920×1408 and resampled 4:3 horizontally. Full 2560-column detail would need a horizontal scale of 8/3, **a user decision, open**.
 - **1080p (scale 1.5) walking:** 59.44 / 59.52 FPS, 99.5–99.6 % one-vblank (build 1070, [record](experiments/2026-12-23-render-scale-1080p.md)).
@@ -209,7 +214,7 @@ The HIRES9 PPU memory and block-head cuts and the HIRES8 jump tables have no swi
 ```bash
 # Source snapshot + build (always a new N). From a snapshot use PYTHONPATH=local/ratchet/source-snapshot-N python -P …
 python -P -m anyps3.build_game local/ratchet/EBOOT.analysis.elf --firmware local/ratchet/firmware-verified/dev_flash/sys/external \
-  --key-file local/ratchet/app-key.json --profile profiles/ratchet-acit.json --max-steps 1000000000000 -o local/ratchet/native-bundle-N
+  --key-file local/ratchet/app-key.json --profile profiles/ratchet-acit.json --max-steps 1000000000000000000 -o local/ratchet/native-bundle-N
 ANYPS3_EXTRA_CXXFLAGS='-march=native -ffp-contract=off' ANYPS3_RSX_VK_BUILD=1 PYTHONPATH=. \
   python local/ratchet/tools/virtual_pad.py build -j 16 local/ratchet/native-bundle-N local/ratchet/native-virtual-N
 # Whole-commit snapshot + build (HIRES9-PC; snapshot = git archive of COMMIT, holds the compile lock via the caller):

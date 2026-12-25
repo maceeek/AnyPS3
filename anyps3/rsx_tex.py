@@ -208,9 +208,13 @@ template<class State> static Texture decode_texture(State& s,const Reg& reg,unsi
     }
     offset=required;
     if(offset>0x10000000)throw std::runtime_error("RSX texture too large");
-    const unsigned texture_offset=reg(base);
+    const unsigned texture_offset=reg(base)&0x7fffffffu; // bit 31 is no address bit (RPCS3 RSXTexture.cpp:28 fragment, :475 vertex)
     const std::uint64_t limit=location==1?gpu.local_size:0x10000000u;
-    if(texture_offset>=limit || offset>limit-texture_offset)throw std::runtime_error("RSX texture outside VRAM/IO aperture");
+    if(texture_offset>=limit || offset>limit-texture_offset){
+        char detail[256];std::snprintf(detail,sizeof detail,"RSX texture outside VRAM/IO aperture (%s unit=%u location=%u offset=%08x bytes=%llx limit=%llx format=%08x size=%ux%u control0=%08x control3=%08x)",
+            vertex?"vertex":"fragment",unit,location,texture_offset,static_cast<unsigned long long>(offset),static_cast<unsigned long long>(limit),format,width,height,control0,control3);
+        throw std::runtime_error(detail);
+    }
     bool tiled=false;
     for(const auto& tile:gpu.tiles)if(tile.bound && tile.location==location-1 &&
         texture_offset<std::uint64_t(tile.offset)+tile.size && tile.offset<std::uint64_t(texture_offset)+offset)tiled=true;

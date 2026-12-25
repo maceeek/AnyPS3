@@ -178,6 +178,15 @@ static void lod_border(){
  eq(sample_texture(decode(s),.5f,.5f),{-2,-2,-2,-2});
  std::puts("PASS signed LOD bias, min/max, mip interpolation, border color/SNORM and float flags");
 }
+static void offset_bit(){
+ // The game's 512x1 ramp (offset 0x81efe980): bit 31 is no address bit, the 31 address bits still are checked.
+ PpuState s;init(s,0xa5,2,1,1,1);auto& R=s.rsx.registers;s.memory.store(0xc0008000,4,0xff00ff00);s.memory.store(0xc0008004,4,0xffff0000);
+ R[0x1a00]=0x80008000;const auto t=decode(s);
+ eq(sample_texture(t,.25f,.5f),{0,1,0,1});eq(sample_texture(t,.75f,.5f),{1,0,0,1});
+ std::string error;R[0x1a00]=0x807fffff;try{(void)decode(s);}catch(const std::runtime_error& e){error=e.what();}
+ assert(error.find("aperture (fragment unit=0 location=1 offset=007fffff bytes=8 ")!=std::string::npos);
+ std::puts("PASS texture offset bit 31 ignored, aperture still enforced");
+}
 static void validation(){
  for(unsigned n=2;n<8;++n){PpuState s;init(s);auto& R=s.rsx.registers;
   if(n==2)R[0x1a08]|=0x03000000;
@@ -216,7 +225,7 @@ static void parallel(){
 }
 int main(int argc,char** argv){assert(argc==2);const std::string mode=argv[1];
  if(mode=="signed")signed_remap();else if(mode=="formats")formats();else if(mode=="depth")depth();else if(mode=="layouts")layouts();
- else if(mode=="cubes")cubes();else if(mode=="lod")lod_border();else if(mode=="parallel")parallel();else validation();}
+ else if(mode=="cubes")cubes();else if(mode=="lod")lod_border();else if(mode=="parallel")parallel();else if(mode=="offset")offset_bit();else validation();}
 '''
 
 
@@ -252,4 +261,5 @@ class RsxTextureTests(unittest.TestCase):
     def test_cube_faces_mips_and_shader(self): self.run_case('cubes')
     def test_lod_and_border(self): self.run_case('lod')
     def test_parallel_new_texture_states(self): self.run_case('parallel')
+    def test_offset_bit31_is_not_an_address_bit(self): self.run_case('offset')
     def test_explicit_errors(self): self.run_case('validation')

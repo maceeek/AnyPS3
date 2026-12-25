@@ -736,9 +736,17 @@ struct Session {
     }
     bool has_labels()const{if(!labels.empty() || held)return true;for(const auto& f:flights)if(!f.labels.empty())return true;return false;}
     template<class F> void each_label(F f)const{for(const auto& flight:flights)for(const auto& label:flight.labels)f(label);for(const auto& label:labels)f(label);if(held)for(const auto& label:held->labels)f(label);}
+    // Cause bits above bit 4 and the constant index in the upper half are set by rsx_vk_vertex.py.
+    static std::string vertex_failure(unsigned status){
+        std::string why;
+        if(status&64)why=" (unwritten constant "+std::to_string(status>>16)+")";
+        else if(status&256)why=" (input index)";
+        else if(status&512)why=" (flow control)";
+        return why;
+    }
     void validate_pending(NativeVulkan::GraphicsBatch& b,const std::vector<Pending>& work){
         for(const auto& p:work){unsigned status=0;std::memcpy(&status,static_cast<char*>(b.map)+p.status,4);
-            if(status&16)throw std::runtime_error("RSX GPU VP indexed access/address conversion failed; no guest commit");
+            if(status&16)throw std::runtime_error("RSX GPU VP execution failed"+vertex_failure(status)+"; no guest commit");
             if(status&4)throw std::runtime_error("RSX derivatives/implicit texture LOD in divergent flow are unsupported; no guest commit");
             if(status&2)throw std::runtime_error("RSX FP execution budget exhausted; no guest commit");
             if(status)throw std::runtime_error("RSX graphics shader error; no guest commit");}
@@ -932,7 +940,7 @@ struct Session {
             std::array<std::uint8_t,24> bytes{};
             if(label.kind==1){
                 if(claim)claim->snapshot_into(label.mapping,0,24,bytes.data());else label.mapping.read(0,bytes.data(),24);
-                write_be(bytes.data(),8,timebase_ticks());write_be(bytes.data()+16,4,label.value);write_be(bytes.data()+8,4,read_be(bytes.data()+8,4)|0x80000000u);
+                write_be64(bytes.data(),timebase_ticks());write_be(bytes.data()+16,4,label.value);write_be(bytes.data()+8,4,read_be(bytes.data()+8,4)|0x80000000u);
             }else if(label.kind==2){
                 if(label.event_flags){if(!state.event)throw std::runtime_error("RSX completion has no event transport");
                     const bool claimed=bool(claim);claim.reset();
@@ -943,7 +951,7 @@ struct Session {
                 unsigned value=unsigned(count);if(label.value>1)value=label.value==5?((value || !label.active || !label.stats)?0u:0xffffu):((label.active && label.stats)?0xffffffffu:0u);
                 const auto now=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
                 state.rsx.report_timestamp=std::max(now,state.rsx.report_timestamp+1);
-                write_be(bytes.data(),8,state.rsx.report_timestamp);write_be(bytes.data()+8,4,value);
+                write_be64(bytes.data(),state.rsx.report_timestamp);write_be(bytes.data()+8,4,value);
             }else write_be(bytes.data(),4,label.value);
             if(claim)claim->commit(label.mapping,0,bytes.data(),label.size);else label.mapping.write(0,bytes.data(),label.size);
         }
@@ -2378,6 +2386,38 @@ template<class Vertex> static bool prepared(Session& session,const std::vector<s
                 if(d[3]&1){text<<" END";break;}
             }
             if(seen.insert(text.str()).second)std::fprintf(stderr,"VP_TRACE %s\n",text.str().c_str());
+        }
+        // Draws whose program loads an address register directly from an input attribute that is not finite (first 30): mode bits, formats, values.
+        static unsigned address_reports=0;
+        if(trace && address_reports<30 && state.rsx.draw.immediate_vertices.empty()){
+            const auto& gpu=std::as_const(state.rsx);const unsigned first=r.get(0x1ea0,0),mask=r(0x1ff0);
+            for(unsigned pc=first;pc<544;++pc){const auto* d=gpu.transform_program.data()+pc*4;
+                const unsigned raw=((d[2]>>23)&511)|((d[1]&255)<<9),attr=(d[1]>>8)&15;
+                if(((d[1]>>22)&31)==13 && (raw&3)==2 && (mask&(1u<<attr))){
+                    std::vector<unsigned> ids;
+                    if(device)for(const auto& range:state.rsx.draw.ranges)for(unsigned i=0;i<range.second;++i)ids.push_back(range.first+i);
+                    for(const auto& tri:indices)ids.insert(ids.end(),tri.begin(),tri.end());
+                    unsigned bad=0,at=0;for(const auto id:ids)if(!std::isfinite(fetch_attribute(state,r,attr,id)[(raw>>14)&3])){if(!bad++)at=id;}
+                    if(bad){++address_reports;
+                        std::fprintf(stderr,"VP_TRACE nonfinite address source: pc=%u v%u vertices=%zu bad=%u first=%u device=%d primitive=%u start=%u bools=%08x mask=%04x base=%08x\n",pc,attr,ids.size(),bad,at,device!=nullptr,state.rsx.draw.primitive,first,r.get(0x1ff8,0),mask,r.get(0x1738,0));
+                        for(unsigned v=0;v<16;++v)if(mask&(1u<<v)){std::fprintf(stderr,"VP_TRACE   v%u format=%08x offset=%08x",v,r(0x1740+4*v),r(0x1680+4*v));
+                            for(const auto id:{ids.front(),at,ids.back()}){const auto x=fetch_attribute(state,r,v,id);std::fprintf(stderr,"  [%u] %g %g %g %g",id,x[0],x[1],x[2],x[3]);}
+                            std::fputc('\n',stderr);}
+                    }
+                }
+                if(d[3]&1)break;}
+        }
+        // Programs with relative constant addressing, in the format of tools/rsx_vp_disasm.py, with the constants written before their first draw.
+        static std::set<std::vector<std::uint32_t>> indexed;
+        if(trace && indexed.size()<200){
+            const auto& gpu=std::as_const(state.rsx);const unsigned first=r.get(0x1ea0,0);std::vector<std::uint32_t> words{first};bool relative=false;
+            for(unsigned pc=first;pc<544;++pc){const auto* d=gpu.transform_program.data()+pc*4;words.insert(words.end(),d,d+4);relative|=(d[3]&2)!=0;if(d[3]&1)break;}
+            if(relative && indexed.insert(words).second){
+                std::fprintf(stderr,"VP_TRACE indexed program %zu start=%u vertices=%u unwritten:",indexed.size(),first,device?device->vertices:unsigned(indices.size()*3));
+                for(unsigned i=0;i<468;++i)if(!gpu.transform_constants_written[i*4])std::fprintf(stderr," %u",i);
+                std::fputc('\n',stderr);
+                for(std::size_t i=1;i+3<words.size();i+=4)std::fprintf(stderr,"RSX vp[%zu]=%08x %08x %08x %08x\n",(i-1)/4+first,words[i],words[i+1],words[i+2],words[i+3]);
+            }
         }
     }
     if(attempt.stats.enabled){

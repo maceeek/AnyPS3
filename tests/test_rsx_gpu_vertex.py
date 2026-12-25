@@ -30,15 +30,43 @@ static void indexed_(NativeVulkan& vk){
   if(mode==1 || mode==3)load[0]|=1u<<27;
   else{load[1]|=2u<<12;load[3]|=2;}
   instruction_(g,1,load);auto source=rsxvk::vertex_shader(g,0,true,true);assert(source);
-  auto words=inputs_();if(mode==1)words[9]=rsxdraw::float_bits(-1.f);if(mode==2)words[9]=rsxdraw::float_bits(466.f);if(mode==3)words[9]=rsxdraw::float_bits(-17.f);if(mode==4)words[256+468*4]=0;
+  auto words=inputs_();if(mode==1)words[9]=rsxdraw::float_bits(-1.f);if(mode==2)words[9]=rsxdraw::float_bits(466.f);if(mode==3)words[9]=rsxdraw::float_bits(-17.f);if(mode==4)for(unsigned c=0;c<5;++c)words[256+(c==4?468*4:c)]=0;   // never written: mask 0, reset value 0
   vk.compute(*source,words,1);
-  if(mode>=2)assert(words[7]==16);
+  if(mode==3)assert(words[7]==(16u|256u));   // input index out of range stops, with its cause
+  else if(mode==2 || mode==4){for(unsigned c=0;c<4;++c)assert(words[65+c]==0);assert(words[7]==0);}   // index 468 and unwritten: 0
   else if(mode==1){const float expected[]={-1,0,1};for(unsigned c=0;c<3;++c)assert(rsxdraw::bits_float(words[65+c])==expected[c]);assert(std::isnan(rsxdraw::bits_float(words[68])));}
   else{const float expected[]={2,3,4,5};for(unsigned c=0;c<4;++c)assert(rsxdraw::bits_float(words[65+c])==expected[c]);assert(words[7]==0);}
  }
- std::puts("PASS ARL floor and indexed input/constant wrap, invalid input, undocumented bank and unwritten constant");
+ std::puts("PASS ARL floor and indexed input/constant wrap, invalid input; index 468 and unwritten constant read 0");
 }
-int main(){try{NativeVulkan vk;predicates_(vk);indexed_(vk);}catch(const std::exception& e){std::fprintf(stderr,"FAIL %s\n",e.what());return 1;}}
+static void address_(NativeVulkan& vk){
+ // c[2+A0.x] for sources that are no usable address. Expected index (2+A0.x)&511: NaN 2; +inf and 1e30 saturate to 0x7fffff80 -> 386, never written; -inf 0x80000000 -> 2; -10240 -> 2;
+ // 508 -> 510 reads 0. c2 and c0 hold different values, so an index of 0 or a stop is visible.
+ const float inf=std::numeric_limits<float>::infinity(),nan=std::numeric_limits<float>::quiet_NaN();
+ const std::pair<float,bool> cases[]={{nan,true},{inf,false},{-inf,true},{1e30f,false},{-10240.f,true},{508.f,false},{-512.5f,false}};
+ for(const auto& [source_value,reads_c2]:cases){NativeRsx g;auto arl=instruction_(13,31,2);arl[0]&=~((63u<<15)|(1u<<30));arl[3]&=~(7u<<13);instruction_(g,0,arl);
+  auto load=instruction_(1,0,3,0x1b03,true);load[1]|=2u<<12;load[3]|=2;instruction_(g,1,load);
+  auto source=rsxvk::vertex_shader(g,0,true,true);assert(source);auto words=inputs_();words[9]=rsxdraw::float_bits(source_value);
+  std::array<rsxdraw::Vec4,16> in{};in[2]={source_value,0,1,0};
+  for(unsigned c=0;c<4;++c){words[256+8+c]=rsxdraw::float_bits(float(10+c));g.transform_constants.write(8+c,rsxdraw::float_bits(float(10+c)));g.transform_constants_written.write(8+c,true);}
+  words[256+468*4+2]=15;vk.compute(*source,words,1);const auto out=rsxdraw::run_vertex_program(g,0,in);assert(words[7]==0);
+  for(unsigned c=0;c<4;++c){const float expected=reads_c2?float(10+c):0.f;assert(rsxdraw::bits_float(words[65+c])==expected);assert(out.o[0][c]==expected);}
+ }
+ std::puts("PASS address register from NaN, infinite and huge values: no stop, GPU equals interpreter");
+}
+static void unwritten_(){
+ // The interpreter follows the same rule: c[2+A0.x] with A0.x=floor(-1.25)=-2 reads c0; never written it is 0, a direct read of it stops.
+ for(unsigned mode=0;mode<3;++mode){NativeRsx g;auto arl=instruction_(13,31,2);arl[0]&=~((63u<<15)|(1u<<30));arl[3]&=~(7u<<13);instruction_(g,0,arl);
+  auto load=instruction_(1,0,3,0x1b03,true);if(mode<2){load[1]|=2u<<12;load[3]|=2;}instruction_(g,1,load);
+  if(mode==0)for(unsigned c=0;c<4;++c){g.transform_constants.write(c,rsxdraw::float_bits(float(c+2)));g.transform_constants_written.write(c,true);}
+  std::array<rsxdraw::Vec4,16> in{};in[2]={-1.25f,0,1,0};bool stopped=false;rsxdraw::VertexOut out{};
+  try{out=rsxdraw::run_vertex_program(g,0,in);}catch(const std::runtime_error& e){stopped=std::string(e.what())=="RSX VP reads unwritten constant 0";}
+  assert(stopped==(mode==2));
+  if(mode<2)for(unsigned c=0;c<4;++c)assert(out.o[0][c]==(mode==0?float(c+2):0.f));
+ }
+ std::puts("PASS interpreter: relative read of an unwritten constant is 0, a direct one stops");
+}
+int main(){try{NativeVulkan vk;predicates_(vk);indexed_(vk);address_(vk);unwritten_();}catch(const std::exception& e){std::fprintf(stderr,"FAIL %s\n",e.what());return 1;}}
 '''
 def native_source():
     return graphics_source().split('int main(int argc,char** argv)')[0]+MAIN
@@ -52,4 +80,4 @@ class GpuVertexTests(unittest.TestCase):
             run=subprocess.run([str(root/'test')],env=env,capture_output=True,text=True,timeout=90)
             self.assertEqual(run.returncode,0,run.stdout+run.stderr)
             self.assertNotIn('Validation Error',run.stdout+run.stderr);self.assertNotIn('Validation Warning',run.stdout+run.stderr)
-            self.assertEqual(run.stdout.count('PASS '),2)
+            self.assertEqual(run.stdout.count('PASS '),4)

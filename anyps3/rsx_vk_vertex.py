@@ -51,7 +51,7 @@ static std::optional<std::string> vertex_shader(const NativeRsx& gpu,unsigned st
         if(flow.control && flow.leader[pc])body+="case "+u(pc)+":\n";
         // run_vertex_program stops before the 65,537th instruction: every executed instruction (fall-through, taken or untaken branch,
         // call, RET) is charged before its side effects, not once per switch dispatch.
-        if(flow.control)body+="if(++steps_>65536u){atomicOr(w[7],16u);return;}\n";
+        if(flow.control)body+="if(++steps_>65536u){atomicOr(w[7],528u);return;}\n";
         std::array<unsigned,4> d{};for(unsigned c=0;c<4;++c){if(!gpu.transform_program_written[pc*4+c])return {};d[c]=gpu.transform_program[pc*4+c];}
         const bool indexed_input=d[0]&(1u<<27),indexed_constant=d[3]&2;
         if((indexed_input || indexed_constant) && !checked)return {};
@@ -71,19 +71,21 @@ static std::optional<std::string> vertex_shader(const NativeRsx& gpu,unsigned st
             if(type==1 && index<32)v="t["+std::to_string(index)+"]";
             else if(type==2){
                 auto index=std::to_string((d[1]>>8)&15);
-                if(indexed_input){index="("+index+"+"+address+")";body+="if("+index+"<0 || "+index+">=16){atomicOr(w[7],16u);return;}\n";}
+                if(indexed_input){index="("+index+"+"+address+")";body+="if("+index+"<0 || "+index+">=16){atomicOr(w[7],272u);return;}\n";}
                 v="input_["+index+"]";
             }
             else if(type==3){const unsigned index=(d[1]>>12)&1023;Vec4 c{};
                 if(indexed_constant){
+                    // Relative reads never stop: an unwritten constant holds its reset value 0 (RPCS3 rsx_methods.cpp:140), an index >=468 reads 0
+                    // (RSXVertexPrologue.glsl _fetch_indexed_constant). The particle program of A Crack in Time does both and discards the
+                    // results (docs/knowledge/experiments/2026-12-23-level-bot.md).
                     const auto idx="(("+u(index)+"+uint("+address+"))&511u)";
-                    body+="if("+idx+">=468u){atomicOr(w[7],16u);return;}if(w[w[2]+1872u+"+idx+"]!=15u){atomicOr(w[7],16u);return;}\n";
-                    v="load4(w[2]+4u*"+idx+")";
+                    v="("+idx+"<468u?load4(w[2]+4u*"+idx+"):vec4(0))";
                 }else{
                     if(index<468){
                         bool all_written=true;for(unsigned j=0;j<4;++j){if(!gpu.transform_constants_written[index*4+j])all_written=false;c[j]=bits_float(gpu.transform_constants[index*4+j]);}
                         // A path that is not executed may reference an unwritten constant: check at run time (the interpreter stops only when it reads one).
-                        if(flow.control)body+="if(w[w[2]+1872u+"+u(index)+"]!=15u){atomicOr(w[7],16u);return;}\n";
+                        if(flow.control)body+="if(w[w[2]+1872u+"+u(index)+"]!=15u){if((atomicOr(w[7],80u)&96u)==0u)atomicOr(w[7],"+u(index<<16)+");return;}\n";
                         else if(!all_written)valid=false;
                     }
                     v=dynamic_constants?(index<468?"load4(w[2]+"+u(index*4)+")":"vec4(0)"):literal(c);
@@ -107,7 +109,8 @@ static std::optional<std::string> vertex_shader(const NativeRsx& gpu,unsigned st
                 if(d[0]&(1u<<13))body+="if(pass_["+u(c)+"]){";
                 if(!scalar && ((d[1]>>22)&31)==13){
                     if(tmp>1 || (to_output && dst!=31)){valid=false;return;}
-                    body+="if(isnan(v["+u(c)+"]) || isinf(v["+u(c)+"]) || v["+u(c)+"] < -2147483648.0 || v["+u(c)+"] >= 2147483648.0){atomicOr(w[7],16u);return;}address_["+u(tmp)+"]["+u(c)+"]=int(floor(v["+u(c)+"]));";
+                    // Garbage sources occur in modes that never use the address (same record): NaN gives 0, the rest saturates to int.
+                    body+="address_["+u(tmp)+"]["+u(c)+"]=isnan(v["+u(c)+"])?0:int(clamp(floor(v["+u(c)+"]),-2147483648.0,2147483520.0));";
                 }else{
                 if(tmp==63 && (!to_output || (dst==31 && (d[0]&((1u<<14)|(1u<<29))))))body+="cc["+u(cc_index)+"]["+u(c)+"]=v["+u(c)+"];";
                 if(to_output && dst!=31 && !(scalar && tmp!=63))body+="o["+std::to_string(dst)+"]["+std::to_string(c)+"]=v["+std::to_string(c)+"];";
@@ -152,8 +155,8 @@ static std::optional<std::string> vertex_shader(const NativeRsx& gpu,unsigned st
             if(sca==12)body+="if("+condition+"){if(sp_==0u){done_=true;break;}pc_=stack_[--sp_];continue;}\n";
             else{
                 const unsigned target=VertexFlow::immediate(d.data());
-                const std::string jump=target>=544?"atomicOr(w[7],16u);return;":"pc_="+u(target)+";continue;";
-                body+="if("+condition+"){"+(call?"if(sp_>=16u){atomicOr(w[7],16u);return;}stack_[sp_++]="+u(pc+1)+";":"")+jump+"}\n";
+                const std::string jump=target>=544?"atomicOr(w[7],528u);return;":"pc_="+u(target)+";continue;";
+                body+="if("+condition+"){"+(call?"if(sp_>=16u){atomicOr(w[7],528u);return;}stack_[sp_++]="+u(pc+1)+";":"")+jump+"}\n";
             }
         }
         body+="}\n";
@@ -162,9 +165,9 @@ static std::optional<std::string> vertex_shader(const NativeRsx& gpu,unsigned st
             if(flow.control){body+="done_=true;break;\n";continue;}
             ended=true;break;
         }
-        if(flow.control && pc+1>=544)body+="atomicOr(w[7],16u);return;\n";
+        if(flow.control && pc+1>=544)body+="atomicOr(w[7],528u);return;\n";
     }
-    if(flow.control)body+="default:atomicOr(w[7],16u);return;}if(done_)break;}\n";
+    if(flow.control)body+="default:atomicOr(w[7],528u);return;}if(done_)break;}\n";
     else if(!ended)return {};
     body+="for(uint n=0u;n<16u;++n){uvec4 v=floatBitsToUint(o[n]);uint at=1u+w[0]*64u+id*64u+n*4u;for(uint c=0u;c<4u;++c)w[at+c]=v[c];}}\n";
     return preamble()+body;

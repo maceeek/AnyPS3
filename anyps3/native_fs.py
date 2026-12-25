@@ -6,6 +6,7 @@ TYPES = r'''
 #include <sys/stat.h>
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #include <dirent.h>
 #include <map>
@@ -170,21 +171,43 @@ struct NativeFilesystem {
         }
         return error?0x8002bc01:0;
     }
+    // A session's cache directory is locked (flock) while its process lives. A killed or crashed process cannot remove its directory,
+    // so the next mount does. Only directories with this prefix are touched; the root lock covers the step between creating and locking.
+    std::shared_ptr<int> cache_lock;
+    static std::shared_ptr<int> lock_directory(const std::filesystem::path& path,int operation){
+        const int fd=::open(path.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return {};
+        std::shared_ptr<int> lock(new int(fd),[](int* p){::close(*p);delete p;});
+        return ::flock(fd,operation)==0?lock:std::shared_ptr<int>();
+    }
+    void remove_dead_caches(){
+        std::error_code error;std::vector<std::filesystem::path> found;
+        for(std::filesystem::directory_iterator it(cache_root,error),end;!error && it!=end;it.increment(error)){
+            const auto name=it->path().filename().string();
+            if(name.size()==21 && name.compare(0,15,"anyps3-session-")==0)found.push_back(it->path());
+        }
+        for(const auto& path:found)if(const auto lock=lock_directory(path,LOCK_EX|LOCK_NB)){
+            std::error_code ignored;std::filesystem::remove_all(path,ignored);
+            std::fprintf(stderr,"native cache of a dead session removed host=%s\n",path.c_str());}
+    }
     std::uint32_t mount_cache(const std::string& name){
         if(name.size()>31 || name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")!=std::string::npos)return 0x8002bc03;
         if(cache_root.empty())throw std::runtime_error("cache mount requires explicit ANYPS3_CACHE_ROOT directory");
         if(!name.empty() && !cache.empty() && name==cache_id)return 1;
         // A fresh host directory belongs exclusively to this runtime session.
         // Cross-session persistence is not advertised; first mount is cleared.
-        auto pattern=(cache_root/"anyps3-XXXXXX").string();
+        const auto root_lock=lock_directory(cache_root,LOCK_EX);if(!root_lock)return 0x8002bc01;
+        remove_dead_caches();
+        auto pattern=(cache_root/"anyps3-session-XXXXXX").string();
         if(!::mkdtemp(pattern.data()))return 0x8002bc01;
+        auto lock=lock_directory(pattern,LOCK_EX|LOCK_NB);
+        if(!lock){std::error_code ignored;std::filesystem::remove(pattern,ignored);return 0x8002bc01;}
         const auto previous=cache;
         if(!previous.empty()){
             const auto result=clear_cache();
             if(result){std::error_code ignored;std::filesystem::remove(pattern,ignored);return result;}
             std::error_code ignored;std::filesystem::remove(previous,ignored);
         }
-        cache=pattern;cache_id=name;
+        cache=pattern;cache_id=name;cache_lock=std::move(lock);
         std::fprintf(stderr,"native cache mounted id=%s guest=/dev_hdd1 host=%s cleared=1\n",name.c_str(),cache.c_str());
         return 0;
     }

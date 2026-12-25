@@ -47,6 +47,46 @@ CPP = r'''
     }();
     return stride;
 }
+// Upper bound of captured frames per run (disk use); a long automated run raises it explicitly.
+[[maybe_unused]] static unsigned long long rsx_frame_limit(){
+    static const unsigned long long limit=[]{
+        const char* v=std::getenv("ANYPS3_FRAME_LIMIT");
+        if(!v || !*v)return 256ull;
+        char* end=nullptr;const auto n=std::strtoull(v,&end,10);
+        if(*end || !n || n>100000 || *v<'0' || *v>'9')throw std::runtime_error("invalid ANYPS3_FRAME_LIMIT (1..100000)");
+        return n;
+    }();
+    return limit;
+}
+// ANYPS3_FRAME_DEPTH=1: a synchronous capture also writes the resident depth surfaces as depth-<frame>-<age>.bin
+// (little-endian: "APS3DEP1", width, height, samples, bits, offset, age, then the words), before the frame file appears.
+[[maybe_unused]] static bool rsx_frame_depth(){
+    static const bool on=[]{const char* v=std::getenv("ANYPS3_FRAME_DEPTH");
+        if(v && std::strcmp(v,"0") && std::strcmp(v,"1"))throw std::runtime_error("invalid ANYPS3_FRAME_DEPTH (0|1)");
+        return v && *v=='1';}();
+    return on;
+}
+#ifdef ANYPS3_RSX_VK
+[[maybe_unused]] static void rsx_depth_write(const std::filesystem::path& path,const RsxDepthCapture& depth){
+    const std::uint32_t head[6]={depth.width,depth.height,depth.samples,depth.bits,depth.offset,depth.age};
+    if(depth.data.size()!=std::size_t(depth.width)*depth.height*depth.samples*(depth.bits==16?2:4))throw std::runtime_error("RSX depth capture size mismatch");
+    std::unique_ptr<std::FILE,int(*)(std::FILE*)> file(std::fopen(path.c_str(),"wbx"),std::fclose);
+    if(!file || std::fwrite("APS3DEP1",1,8,file.get())!=8 || std::fwrite(head,4,6,file.get())!=6 ||
+       std::fwrite(depth.data.data(),1,depth.data.size(),file.get())!=depth.data.size() || std::fflush(file.get()))
+        throw std::runtime_error("cannot write RSX depth capture");
+}
+// The files appear complete: written under a temporary name, then renamed; age 0 (the newest surface) comes last.
+[[maybe_unused]] static void rsx_depth_files(PpuState& s,const std::filesystem::path& root,const char* kind,std::uint64_t frame){
+    const auto depths=rsx_graphics_depth(s);
+    for(auto depth=depths.rbegin();depth!=depths.rend();++depth){
+        char name[48];std::snprintf(name,sizeof(name),"%s-%06llu-%u.bin",kind,static_cast<unsigned long long>(frame),depth->age);
+        const auto path=root/name,part=root/(std::string("part-")+name);rsx_depth_write(part,*depth);std::filesystem::rename(part,path);
+    }
+}
+#endif
+[[maybe_unused]] static void rsx_check_frame_budget(unsigned long long captured){
+    if(captured>=rsx_frame_limit())throw std::runtime_error("headless RSX capture budget exhausted ("+std::to_string(rsx_frame_limit())+" frames)");
+}
 // Diagnostic pairs cover synchronous captures (first eight flips and operator
 // triggers). Native and visual readbacks run on the same RSX owner before it
 // advances the FIFO. Asynchronous stride captures remain unchanged.
@@ -135,7 +175,7 @@ static void rsx_capture_display(PpuState& s,unsigned id){
     // Consume a pending request even when the stride saves this flip anyway (one request = one saved flip).
     const bool requested=rsx_frame_trigger(true);
     if(gpu.flips>8 && gpu.flips%stride && !requested)return;
-    if(gpu.captured_frames>=256)throw std::runtime_error("headless RSX capture budget exhausted (256 frames)");
+    rsx_check_frame_budget(gpu.captured_frames);
     if(s.video.format!=0)throw std::runtime_error("unsupported RSX scanout format");
     const auto& buffer=gpu.display_buffers[id];unsigned width=buffer.width,height=buffer.height;
     std::vector<std::uint8_t> rgba;
@@ -163,6 +203,9 @@ static void rsx_capture_display(PpuState& s,unsigned id){
             static_cast<unsigned long long>(gpu.captured_frames+1),static_cast<unsigned long long>(gpu.flips),
             id,buffer.width,buffer.height,width,height,comparison.c_str());
     }
+#ifdef ANYPS3_RSX_VK
+    if(rsx_frame_depth())rsx_depth_files(s,root,"depth",gpu.captured_frames+1);
+#endif
     rsx_capture_write(path,rgba,id,width,height);
     ++gpu.captured_frames;
     std::fprintf(stderr,"RSX captured frame=%llu buffer=%u size=%ux%u file=%s\n",

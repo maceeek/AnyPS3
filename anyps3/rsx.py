@@ -30,6 +30,12 @@ struct NativeRsx {
     std::array<std::uint64_t,256> io_flags{};
     bool fifo_enabled=false,semaphore_wait=false,trace=false,vsync=true;std::uint32_t return_offset=UINT32_MAX,packet_index=0;
     std::uint64_t commands=0;
+    // {position, word} of a jump, call or return that stood at the end of the queue when the guest moved PUT past it (rsx_fifo_latch_jump).
+    static constexpr std::uint64_t no_latch=UINT64_MAX;
+    struct Latch {std::atomic<std::uint64_t> value{no_latch};Latch()=default;Latch(const Latch& o):value(o.value.load()){}
+        Latch& operator=(const Latch& o){value.store(o.value.load());return *this;}} fifo_latch;
+    std::uint64_t fifo_latched=0,fifo_late_fetches=0;   // latched words used; those that memory no longer held when the reader came
+    std::shared_ptr<void> flight; // RsxFlight: last commands of the queue, printed when a FIFO run fails
     std::uint64_t zcull_generation=0;
     // NV4097_INVALIDATE_L2 (0x1fd8) count, last value and the draw count at that time (diagnostics only).
     std::uint64_t texture_invalidations=0,texture_invalidation_draw=0;std::uint32_t texture_invalidation_value=0;
@@ -88,6 +94,9 @@ static std::uint64_t rsx_graphics_held_poll(PpuState&);   // 0: no held flip; el
 static void rsx_flip_settle(PpuState&);
 static bool rsx_graphics_defer_report(PpuState&,std::uint64_t,unsigned,bool,bool);
 [[maybe_unused]] static bool rsx_graphics_scanout(PpuState& s,unsigned id,std::vector<std::uint8_t>* capture,bool present,unsigned* visual_width=nullptr,unsigned* visual_height=nullptr,bool count_frame=true);
+// Resident depth surfaces of the current frame (observation only, ANYPS3_FRAME_DEPTH): raw D16/D24 words, samples as consecutive layers.
+struct RsxDepthCapture {std::uint32_t width,height,samples,bits,offset,age;std::vector<std::uint8_t> data;};
+[[maybe_unused]] static std::vector<RsxDepthCapture> rsx_graphics_depth(PpuState& s);
 [[maybe_unused]] static bool rsx_graphics_present_pixels(PpuState& s,unsigned id,const std::vector<std::uint8_t>& rgba);
 #endif
 // FRAMETIME wave: page-synchronisation requests of other threads (SPU lanes, PPU faults) used to wait for the owner's whole FIFO run or
@@ -473,7 +482,7 @@ static bool rsx_graphics_flip_async(PpuState& s,unsigned id,std::uint64_t addres
     if(capture && (image->width!=buffer.width || image->height!=buffer.height || image->layers!=1))return false;
     const auto capture_image=image->visual?image->visual:image;
     if(capture && image->visual && NativeVulkan::graphics_visual_trace())std::fprintf(stderr,"RENDER_SCALE_CAPTURE frame=%u taint=%s\n",unsigned(s.rsx.captured_frames),session->vk.graphics_visual_taint_names(image->visual->visual_taint).c_str());
-    if(capture && s.rsx.captured_frames>=256)throw std::runtime_error("headless RSX capture budget exhausted (256 frames)");
+    if(capture)rsx_check_frame_budget(s.rsx.captured_frames);
     // The capture copy needs width*height*4 bytes of this batch's staging. Decide before defer_flip attaches the flip labels: submit
     // the preceding work and record the flip into a fresh batch, or take the synchronous capture path when even an empty batch is
     // too small (never "staging exhausted" in the middle of a deferred flip).
@@ -551,6 +560,30 @@ static bool rsx_graphics_flip_async(PpuState& s,unsigned id,std::uint64_t addres
     }
     if(!s.rsx.graphics_session)session->leave_fifo();
     return true;
+}
+// age 0 = the most recently used depth surface. Surfaces, their dirty state and guest memory stay unchanged.
+[[maybe_unused]] static std::vector<RsxDepthCapture> rsx_graphics_depth(PpuState& s){
+    auto* session=static_cast<rsxgraphics::Session*>(s.rsx.graphics_session?s.rsx.graphics_session:s.rsx.graphics_owner.get());
+    std::vector<RsxDepthCapture> result;if(!session)return result;
+    if(!s.rsx.graphics_session)session->enter_fifo();
+    session->flush(false,nullptr,0,"depth_capture");
+    struct Source {std::shared_ptr<NativeVulkan::GraphicsImage> image;std::uint64_t use;std::uint32_t offset;};
+    std::vector<Source> sources;
+    for(const auto& surface:session->surfaces)if(surface.depth && !surface.partial && surface.image)sources.push_back({surface.image,surface.last_use,std::uint32_t(surface.target.offset)});
+    std::stable_sort(sources.begin(),sources.end(),[](const Source& a,const Source& b){return a.use>b.use;});
+    for(const auto& source:sources){
+        const auto& image=*source.image;const auto bpp=rsxgraphics::image_bpp(image.format);
+        const auto bytes=std::uint64_t(image.width)*image.height*image.layers*bpp;
+        if(!session->ensure_upload_capacity(bytes+65536))throw std::runtime_error("RSX depth capture exceeds staging capacity");
+        if(!session->vk.graphics_space_fits(*session->batch,bytes))session->submit_async("capture_space");
+        const auto at=session->vk.graphics_transfer(*session->batch,source.image,VK_IMAGE_ASPECT_DEPTH_BIT,bpp);
+        session->vk.graphics_finish(*session->batch);
+        RsxDepthCapture out{image.width,image.height,image.layers,bpp==2?16u:24u,source.offset,std::uint32_t(result.size()),{}};out.data.resize(bytes);
+        std::memcpy(out.data.data(),static_cast<const char*>(session->batch->map)+at,bytes);
+        session->flush(false,nullptr,0,"depth_capture");result.push_back(std::move(out));
+    }
+    if(!s.rsx.graphics_session)session->leave_fifo();
+    return result;
 }
 // A scanout without a GPU-resident surface (CPU/SPU-written buffer, packed R32 scanout) is converted on the CPU
 // (rsx_display_pixels) and presented through the same Vulkan WSI window as GPU scanouts. A separate SDL renderer
@@ -770,6 +803,78 @@ static bool rsx_fifo_bytes_observable(GuestMemory& m,const std::uint8_t* data,un
     if(!alias_access)for(const auto* guard=GuestMemory::HostGuard::head;guard;guard=guard->next)if(guard->touches_any(data,size))return true;
     return m.concurrent() && m.page_broker.enabled.load(std::memory_order_acquire) && !m.page_broker.owner_unclaimed(data,size);
 }
+// Flight recorder of the command queue: what the consumer read last, kept in memory and printed once, when a FIFO run ends with an
+// exception. Only the consumer writes it. `packets` holds every command header, `flow` only what moves or limits the reader (jumps,
+// calls, returns, PUT refreshes, semaphore waits), so it reaches much further back. Nothing is written to disk before a stop.
+struct RsxFlight {
+    enum Kind:std::uint32_t {Start,Put,Jump,Call,Return,Wait,Late};
+    struct Packet {std::uint32_t at,header,put,flip;};
+    struct Flow {std::uint64_t command;std::uint32_t kind,at,value,flip;};
+    static constexpr unsigned kPackets=8192,kFlow=2048;
+    std::array<Packet,kPackets> packets{};std::array<Flow,kFlow> flow{};std::uint64_t packet_count=0,flow_count=0;bool dumped=false;
+    // A reader that waits (semaphore, jump to itself, incomplete packet) meets the same command again on every poll: recorded once.
+    void packet(std::uint32_t at,std::uint32_t header,std::uint32_t put,std::uint64_t flip){
+        if(packet_count){const auto& last=packets[(packet_count-1)%kPackets];if(last.at==at && last.header==header && last.put==put)return;}
+        packets[packet_count++%kPackets]={at,header,put,std::uint32_t(flip)};}
+    void event(Kind kind,std::uint64_t command,std::uint32_t at,std::uint32_t value,std::uint64_t flip){
+        if(flow_count && kind==Start){const auto& last=flow[(flow_count-1)%kFlow];if(last.command==command && last.at==at && (last.kind==Wait || last.value==value))return;}
+        flow[flow_count++%kFlow]={command,kind,at,value,std::uint32_t(flip)};}
+};
+// The memory around the stop is read twice, 20 ms apart: a word that differs from the executed header, or between the two reads, was
+// written after the consumer had read it. The reads must not disturb what they show: as in window_fill below, bytes that are observed,
+// guarded or claimed are not touched (printed as ????????), so no callback, coherence service or fault runs here.
+[[gnu::noinline,gnu::cold]] static void rsx_flight_dump(NativeRsx& gpu,GuestMemory& m,RsxFlight& f){
+    if(f.dumped || !f.packet_count)return;
+    f.dumped=true;
+    static const char* names[]={"start","put","jump","call","return","wait","late"};
+    const auto last=f.packets[(f.packet_count-1)%RsxFlight::kPackets];
+    std::fprintf(stderr,"RSX FLIGHT stop io=%08x header=%08x cached_put=%08x flip=%u packets=%" PRIu64 " flow=%" PRIu64 " return=%08x\n",last.at,last.header,last.put,last.flip,f.packet_count,f.flow_count,gpu.return_offset);
+    const auto flows=std::min<std::uint64_t>(f.flow_count,256),packets=std::min<std::uint64_t>(f.packet_count,256);
+    for(auto i=f.flow_count-flows;i<f.flow_count;++i){const auto& e=f.flow[i%RsxFlight::kFlow];
+        std::fprintf(stderr,"RSX FLIGHT flow command=%" PRIu64 " flip=%u %s io=%08x value=%08x\n",e.command,e.flip,names[e.kind],e.at,e.value);}
+    for(auto i=f.packet_count-packets;i<f.packet_count;++i){const auto& e=f.packets[i%RsxFlight::kPackets];
+        std::fprintf(stderr,"RSX FLIGHT packet io=%08x header=%08x put=%08x flip=%u\n",e.at,e.header,e.put,e.flip);}
+    constexpr int kBefore=128,kAfter=128;std::array<std::uint32_t,kBefore+kAfter> words{};std::array<bool,kBefore+kAfter> valid{};
+    auto word=[&](int i,std::uint32_t& out){const auto at=std::int64_t(last.at)+4*(i-kBefore);if(at<0 || at>UINT32_MAX)return false;
+        std::unique_lock<std::recursive_mutex> scope;
+        if(m.concurrent()){scope=std::unique_lock<std::recursive_mutex>(m.metadata_mutex.value,std::try_to_lock);
+            for(unsigned tries=0;!scope.owns_lock() && tries<100;++tries){std::this_thread::yield();(void)scope.try_lock();}
+            if(!scope.owns_lock())return false;}
+        GuestMemory::Range range;
+        try{GuestMemory::ObserverPause pause(m);range=m.range(rsx_address(gpu,std::uint32_t(at)),4,false,false);}catch(const std::exception&){return false;}
+        for(const auto& part:range.parts)if(rsx_fifo_bytes_observable(m,part.data,part.size))return false;
+        std::uint8_t b[4];range.read(0,b,4);out=(std::uint32_t(b[0])<<24)|(std::uint32_t(b[1])<<16)|(std::uint32_t(b[2])<<8)|b[3];return true;};
+    for(int i=0;i<kBefore+kAfter;++i)valid[i]=word(i,words[i]);
+    for(int i=0;i<kBefore+kAfter;i+=8){std::fprintf(stderr,"RSX FLIGHT memory io=%08" PRIx64 ":",std::uint64_t(std::int64_t(last.at)+4*(i-kBefore))&0xffffffffu);
+        for(int j=i;j<i+8;++j)if(valid[j])std::fprintf(stderr," %08x",words[j]);else std::fprintf(stderr," ????????");
+        std::fputc('\n',stderr);}
+    if(valid[kBefore])std::fprintf(stderr,"RSX FLIGHT header read=%08x now=%08x %s\n",last.header,words[kBefore],last.header==words[kBefore]?"same":"CHANGED");
+    else std::fprintf(stderr,"RSX FLIGHT header read=%08x now=unreadable\n",last.header);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));unsigned changed=0;
+    for(int i=0;i<kBefore+kAfter;++i){std::uint32_t now=0;if(valid[i] && word(i,now) && now!=words[i]){++changed;
+        std::fprintf(stderr,"RSX FLIGHT late write io=%08x %08x -> %08x\n",std::uint32_t(last.at+4*(i-kBefore)),words[i],now);}}
+    std::fprintf(stderr,"RSX FLIGHT end late_writes=%u\n",changed);
+}
+static bool rsx_fifo_flow_word(std::uint32_t w){return (w&0xe0000003)==0x20000000 || (w&0xe0000003)==1 || (w&3)==2 || (w&0xffff0003)==0x20000;}
+// Diagnostics. ANYPS3_RSX_FIFO_LATCH=0 reads the word from memory as before the latch; ANYPS3_RSX_FIFO_LATE_US=N delays the reader by N
+// microseconds at every latched word, which makes the rare late fetch certain. Neither belongs in a normal run.
+static bool rsx_fifo_latch_on=[]{const char* v=std::getenv("ANYPS3_RSX_FIFO_LATCH");if(v && std::strcmp(v,"0") && std::strcmp(v,"1"))throw std::runtime_error("invalid ANYPS3_RSX_FIFO_LATCH");return !v || *v=='1';}();
+static unsigned rsx_fifo_late_us=[]{const char* v=std::getenv("ANYPS3_RSX_FIFO_LATE_US");if(!v)return 0u;char* end=nullptr;const auto n=std::strtoul(v,&end,10);
+    if(*v<'0' || *v>'9' || *end || n>100000)throw std::runtime_error("invalid ANYPS3_RSX_FIFO_LATE_US (0..100000)");
+    return unsigned(n);}();
+// Called ahead of a guest store to PUT. A reader that stands at PUT fetches the word there as soon as PUT moves; on the console this
+// takes no noticeable time, and games rely on it: ACIT's block mover (0x5f4954) ends a temporary list with a jump back, moves PUT and
+// frees the list without waiting. Our reader may come much later, when the memory already holds something else (stop "unimplemented
+// native RSX method 18688", run 1086u2). So the word is taken here, before the store. Only jumps, calls and returns: they are complete
+// in one word, while a method header could no longer match a payload that was rewritten with it.
+static void rsx_fifo_latch_jump(NativeRsx& gpu,GuestMemory& m){
+    if(!gpu.fifo_enabled || !gpu.dma)return;
+    const auto get=static_cast<std::uint32_t>(m.load(gpu.dma+0x44,4));
+    if(get!=static_cast<std::uint32_t>(m.load(gpu.dma+0x40,4)) || (get&3) || get>=0x10000000 || gpu.io[get>>20]==UINT32_MAX)return;
+    std::uint32_t word;
+    try{word=static_cast<std::uint32_t>(m.load(rsx_address(gpu,get),4));}catch(const std::exception&){return;}   // the reader raises it
+    gpu.fifo_latch.value.store(rsx_fifo_flow_word(word)?(std::uint64_t(get)<<32)|word:NativeRsx::no_latch,std::memory_order_release);
+}
 static bool rsx_run_impl(PpuState& s,unsigned budget,bool idle_poll=false){
     auto& gpu=s.rsx;auto& m=s.memory;if(!gpu.fifo_enabled)return false;
     // Wall-clock pacing need not perform a vDSO clock read after every 256
@@ -788,6 +893,8 @@ static bool rsx_run_impl(PpuState& s,unsigned budget,bool idle_poll=false){
     // action method, before every return and on every exception.
     rsxdraw::HostPhase fifo_phase(rsxdraw::HostStage::fifo);   // HOST_PROFILE: FIFO decode (draws switch to their own stages and return here)
     std::uint32_t put=0,get=0;bool cursor=false,pending=false;
+    if(!gpu.flight)gpu.flight=std::make_shared<RsxFlight>();
+    auto& flight=*static_cast<RsxFlight*>(gpu.flight.get());
     struct FifoWindow {std::uint32_t base=0,end=0;bool valid=false,off=false;std::uint32_t words[1024];} window;
     auto publish=[&]{if(pending){window.valid=false;m.store(gpu.dma+0x44,4,get);pending=false;}};
     // A completion the guest can poll (semaphore release, reference) is written only after GET has left its packet, as on the console,
@@ -830,33 +937,44 @@ static bool rsx_run_impl(PpuState& s,unsigned budget,bool idle_poll=false){
         if((step&63)==63){auto* session=static_cast<rsxgraphics::Session*>(gpu.graphics_session);   // a held flip whose vblank came during the run
             if(session && session->held && session->held_clock()>=session->held_due()){window.valid=false;fifo_reads.revoke();rsx_graphics_held_poll(s);}}
 #endif
-        if(!cursor){window.valid=false;put=static_cast<std::uint32_t>(m.load(gpu.dma+0x40,4));get=static_cast<std::uint32_t>(m.load(gpu.dma+0x44,4));cursor=true;}
-        else if(get==put){window.valid=false;put=static_cast<std::uint32_t>(m.load(gpu.dma+0x40,4));}
+        if(!cursor){window.valid=false;put=static_cast<std::uint32_t>(m.load(gpu.dma+0x40,4));get=static_cast<std::uint32_t>(m.load(gpu.dma+0x44,4));cursor=true;
+            if(get!=put)flight.event(RsxFlight::Start,gpu.commands,get,put,gpu.flips);}
+        else if(get==put){window.valid=false;put=static_cast<std::uint32_t>(m.load(gpu.dma+0x40,4));if(get!=put)flight.event(RsxFlight::Put,gpu.commands,get,put,gpu.flips);}
         if((get|put)&3)throw std::runtime_error("unaligned RSX FIFO position");
         if(get==put){publish();return progress;}
-        if(!in_window(get,4))window_fill(get);
+        // The latch is stored before PUT, so a reader that has seen the new PUT sees it. It serves the one fetch at this position.
+        const auto latch=gpu.fifo_latch.value.load(std::memory_order_acquire);const bool latched=std::uint32_t(latch>>32)==get;
+        if(!latched && !in_window(get,4))window_fill(get);
         // Paired read: the header and the word after it are both published ([GET,PUT) holds >= 8 bytes) and on one 4 KiB guest
         // page (one mapping, no fault the single header load would not raise): one 8-byte admission instead of two 4-byte ones.
         // The second word is the first value of a method packet with count >= 1, which the per-word path reads next anyway before
         // anything executes; for any other header it is a published command word read early and unused. ANYPS3_RSX_FIFO_PAIR=0
         // (also a test hook: rsx_fifo_pair) restores separate loads.
         std::uint32_t header,paired=0;bool have_pair=false;
-        if(in_window(get,4))header=window.words[(get-window.base)/4];
+        if(__builtin_expect(latched,0)){
+            header=std::uint32_t(latch);window.valid=false;gpu.fifo_latch.value.store(NativeRsx::no_latch,std::memory_order_relaxed);++gpu.fifo_latched;
+            if(rsx_fifo_late_us){fifo_reads.revoke();std::this_thread::sleep_for(std::chrono::microseconds(rsx_fifo_late_us));}
+            const auto now=static_cast<std::uint32_t>(m.load(rsx_address(gpu,get),4));
+            if(now!=header){flight.event(RsxFlight::Late,gpu.commands,get,now,gpu.flips);
+                if(++gpu.fifo_late_fetches<=16)std::fprintf(stderr,"RSX FIFO late fetch io=%08x word=%08x memory now=%08x flip=%" PRIu64 " latched=%" PRIu64 "\n",get,header,now,gpu.flips,gpu.fifo_latched);
+                if(!rsx_fifo_latch_on)header=now;}
+        }else if(in_window(get,4))header=window.words[(get-window.base)/4];
         else{const auto address=rsx_address(gpu,get);
             if(rsx_fifo_pair && get<put && put-get>=8 && (address&0xfff)<=0xff8){std::uint64_t both;if(!fifo_reads.load(address,8,both))both=m.load(address,8);
                 header=std::uint32_t(both>>32);paired=std::uint32_t(both);have_pair=true;}
             else{std::uint64_t word;if(!fifo_reads.load(address,4,word))word=m.load(address,4);header=static_cast<std::uint32_t>(word);}}
         std::uint32_t next=get+4;
+        flight.packet(get,header,put,gpu.flips);
         if((header&0xe0000003)==0x20000000 || (header&0xe0000003)==1){
             next=header&((header&1)?0xfffffffc:0x1ffffffc);
             if(next==get){publish();return progress;}
-            rsx_address(gpu,next);
+            flight.event(RsxFlight::Jump,gpu.commands,get,next,gpu.flips);rsx_address(gpu,next);
         }else if((header&3)==2){
             if(gpu.return_offset!=UINT32_MAX)throw std::runtime_error("nested RSX FIFO call");
-            next=header&0x1ffffffc;rsx_address(gpu,next);gpu.return_offset=get+4;
+            next=header&0x1ffffffc;flight.event(RsxFlight::Call,gpu.commands,get,next,gpu.flips);rsx_address(gpu,next);gpu.return_offset=get+4;
         }else if((header&0xffff0003)==0x20000){
             if(gpu.return_offset==UINT32_MAX)throw std::runtime_error("RSX FIFO return without call");
-            next=gpu.return_offset;gpu.return_offset=UINT32_MAX;
+            next=gpu.return_offset;gpu.return_offset=UINT32_MAX;flight.event(RsxFlight::Return,gpu.commands,get,next,gpu.flips);
         }else{
             if(header&0xa0030003)throw std::runtime_error("invalid RSX FIFO header "+std::to_string(header));
             const auto count=(header>>18)&0x7ff,method=header&0xfffc,increment=(header&0x40000000)?0u:4u;
@@ -864,6 +982,7 @@ static bool rsx_run_impl(PpuState& s,unsigned budget,bool idle_poll=false){
                 if(get<put && count*4+4>put-get){
                     window.valid=false;put=static_cast<std::uint32_t>(m.load(gpu.dma+0x40,4));
                     if(put&3)throw std::runtime_error("unaligned RSX FIFO position");
+                    flight.event(RsxFlight::Put,gpu.commands,get,put,gpu.flips);
                     if(get<put && count*4+4>put-get){publish();return progress;}
                 }
                 std::uint32_t values[0x800];
@@ -1025,6 +1144,7 @@ static bool rsx_run_impl(PpuState& s,unsigned budget,bool idle_poll=false){
                         // initial snapshot cannot reproduce later PPU writes.
                         if(reg==0x68 && gpu.perf_capture.replay)m.store(address,4,value);
                         if(reg==0x68 && m.load(address,4)!=value){
+                            if(!gpu.semaphore_wait)flight.event(RsxFlight::Wait,gpu.commands,get,value,gpu.flips);
                             if(!gpu.semaphore_wait)std::fprintf(stderr,"RSX semaphore wait address=%08" PRIx64 " expected=%08x actual=%08" PRIx64 "\n",address,value,m.load(address,4));
                             gpu.semaphore_wait=true;gpu.packet_index=i;publish();return progress;
                         }
@@ -1055,7 +1175,7 @@ static bool rsx_run_impl(PpuState& s,unsigned budget,bool idle_poll=false){
         if(gpu.trace)publish();
     }
     publish();return progress;
-    }catch(...){try{publish();}catch(...){}throw;}
+    }catch(...){try{publish();}catch(...){}try{rsx_flight_dump(gpu,m,flight);}catch(...){}throw;}
 }
 [[maybe_unused]] static bool rsx_run(PpuState& s,unsigned budget){
 #ifdef ANYPS3_RSX_VK
@@ -1144,7 +1264,7 @@ static std::uint32_t rsx_syscall(PpuState& s){
     if(r[11]==671){
         if(!gpu.context || static_cast<std::uint32_t>(r[3])!=gpu.context)return MM_EINVAL;
         rsx_require_idle(s);
-        rsx_unmap_region(m,gpu.dma,0x300000);
+        m.watch_store(UINT64_MAX,nullptr);rsx_unmap_region(m,gpu.dma,0x300000);
         for(auto& t:s.ppu_threads)if(t.wait_kind==1 && t.wait_id==gpu.event_queue){
             t.wait_kind=0;t.wait_id=0;t.r[3]=0x80010013;t.pc+=4;s.reschedule=true;
         }
@@ -1204,7 +1324,7 @@ static std::uint32_t rsx_syscall(PpuState& s){
         if(r[4]==1){
             if((r[5]|r[6])&3 || r[5]>UINT32_MAX || r[6]>UINT32_MAX)return MM_EINVAL;
             rsx_address(gpu,r[5]);rsx_address(gpu,r[6]);
-            m.store(gpu.dma+0x44,4,r[5]);m.store(gpu.dma+0x40,4,r[6]);gpu.return_offset=UINT32_MAX;gpu.packet_index=0;gpu.semaphore_wait=false;gpu.fifo_enabled=true;return 0;
+            m.store(gpu.dma+0x44,4,r[5]);m.store(gpu.dma+0x40,4,r[6]);gpu.return_offset=UINT32_MAX;gpu.packet_index=0;gpu.semaphore_wait=false;gpu.fifo_latch=NativeRsx::Latch();gpu.fifo_enabled=true;return 0;
         }
         if(r[4]==0x10a){
             if(r[5]>7)return 0xffffffef;
@@ -1274,6 +1394,7 @@ static std::uint32_t rsx_syscall(PpuState& s){
         const auto dma=gpu.device+0x100000,driver=dma+0x100000,reports=driver+0x100000;
         m.map(dma,0x300000,6,nullptr,0,true);
         gpu.context=0x55555555;gpu.dma=dma;gpu.driver=driver;gpu.reports=reports;
+        m.watch_store(std::uint64_t(dma)+0x40,[&gpu,&m]{rsx_fifo_latch_jump(gpu,m);});
         // The newly created context has no pending display work. This is its
         // initial availability gate, not completion of any submitted frame.
         m.store(gpu.device+0x30,4,1);

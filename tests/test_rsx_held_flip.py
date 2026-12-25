@@ -44,6 +44,13 @@ static void mixed(){
  assert(flips==102 && first>=epoch+UINT64_C(199000000) && second>=first);std::puts("PASS mixed");
 }
 int main(int argc,char** argv){try{
+ // Capture budget: "budget N" expects that captures 0..N-1 are allowed and capture N stops the run with N in the message.
+ if(argc>2 && std::string(argv[1])=="budget"){
+  const auto n=std::stoull(argv[2]);rsx_check_frame_budget(0);rsx_check_frame_budget(n-1);
+  std::string text;try{rsx_check_frame_budget(n);}catch(const std::exception& e){text=e.what();}
+  if(text!="headless RSX capture budget exhausted ("+std::to_string(n)+" frames)")throw std::runtime_error("budget: "+text);
+  std::printf("PASS budget\n");return 0;
+ }
  if(argc>1 && std::string(argv[1])=="mixed"){mixed();return 0;}
  const bool async=argc>1 && std::string(argv[1])=="async";
  setenv("ANYPS3_RSX_BACKEND","gpu",1);setenv("ANYPS3_RSX_WORKER","0",1);setenv("ANYPS3_SPU_THREADS","0",1);
@@ -134,6 +141,21 @@ class HeldFlip(unittest.TestCase):
 
     def test_a_flip_in_another_mode_waits_for_the_held_one(self):
         self.run_mode('mixed')
+
+    def budget(self, frames, limit=None):
+        env = {k: v for k, v in os.environ.items() if k != 'ANYPS3_FRAME_LIMIT'}
+        if limit is not None:
+            env['ANYPS3_FRAME_LIMIT'] = limit
+        return subprocess.run([str(self.exe), 'budget', str(frames)], capture_output=True, text=True, env=env, timeout=60)
+
+    def test_capture_budget(self):
+        for frames, limit in ((256, None), (256, ''), (1, '1'), (3000, '3000'), (100000, '100000')):
+            result = self.budget(frames, limit)
+            self.assertEqual((result.returncode, result.stdout), (0, 'PASS budget\n'), result.stderr)
+        for limit in ('0', '-1', ' 5', '12x', '100001', '99999999999999999999999'):
+            result = self.budget(1, limit)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('invalid ANYPS3_FRAME_LIMIT (1..100000)', result.stderr)
 
     def test_switch_grammar(self):
         with self.assertRaises(AssertionError):

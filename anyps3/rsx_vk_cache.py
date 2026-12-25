@@ -47,6 +47,9 @@ private:
     // cache. Source owners cover VS + FS.
     unsigned graphics_pipeline_limit=cache_limit("ANYPS3_RSX_PIPELINE_LIMIT",1024);
     unsigned compute_pipeline_limit=cache_limit("ANYPS3_RSX_COMPUTE_LIMIT",64);
+    // Seconds between periodic saves of the pipeline cache. Each save writes the whole file (57 MB after a few sessions of ACIT); every
+    // 2 s it made 99 % of the game's disk writes, 3-4 GB per level run. A killed process loses at most this much; a normal end saves.
+    unsigned pipeline_cache_save_s=cache_limit("ANYPS3_RSX_PIPELINE_SAVE_S",30);
     unsigned shader_module_limit=cache_limit("ANYPS3_RSX_MODULE_LIMIT",1024);
     // One device-wide framebuffer cache of handles (weak image references) for all arenas.
     unsigned framebuffer_limit=cache_limit("ANYPS3_RSX_FRAMEBUFFER_LIMIT",256);
@@ -249,6 +252,7 @@ private:
             check(vkCreatePipelineCache(device,&ci,nullptr,&pipeline_cache),"vkCreatePipelineCache empty");}
         else check(result,"vkCreatePipelineCache");
         compile_stats.pipeline_cache_load_bytes=data.size();cache_saved_at=std::chrono::steady_clock::now();
+        pipeline_cache_file_bytes=data.size();
     }
     // The VkPipelineCache holds every pipeline of the session plus what earlier sessions persisted. It used to be replaced by an
     // empty cache after every 128 creations (and the file overwritten with only that segment), so the file kept <= 128 pipelines
@@ -267,12 +271,16 @@ private:
             pipeline_cache_creations=0;++compile_stats.pipeline_cache_rotations;
         }
     }
-    struct PipelineCacheSave {int status=0;bool fixup=false;};   // status 1 written, -1 driver/I/O failure
-    static PipelineCacheSave write_pipeline_cache(VkDevice device,VkPhysicalDevice physical,VkPipelineCache cache,const std::filesystem::path& path)noexcept{
+    // `known` is the payload size of the file on disk. A cache only gains entries, so the same size means that nothing was added (the
+    // pipelines created since came out of it): the file is left alone. A wrong guess would cost a later session some compile time only.
+    std::size_t pipeline_cache_file_bytes=0;
+    struct PipelineCacheSave {int status=0;bool fixup=false;std::size_t bytes=0;};   // status 1 written, 2 unchanged, -1 driver/I/O failure
+    static PipelineCacheSave write_pipeline_cache(VkDevice device,VkPhysicalDevice physical,VkPipelineCache cache,const std::filesystem::path& path,std::size_t known)noexcept{
         PipelineCacheSave out;
         try{
             std::size_t n=0;auto result=vkGetPipelineCacheData(device,cache,&n,nullptr);
             if(result!=VK_SUCCESS || n>pipeline_cache_max_bytes){out.status=-1;return out;}
+            if(known && n==known){out.status=2;return out;}
             std::vector<char> data(n);result=vkGetPipelineCacheData(device,cache,&n,data.data());
             if(result!=VK_SUCCESS){out.status=-1;return out;}
             // Mesa 26.2 Lavapipe reports 20 after writing its complete 32-byte
@@ -283,7 +291,7 @@ private:
                 if(p.vendorID==0x10005u && p.deviceType==VK_PHYSICAL_DEVICE_TYPE_CPU && h.headerSize==data.size() && h.headerVersion==VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
                    h.vendorID==p.vendorID && h.deviceID==p.deviceID && !std::memcmp(h.pipelineCacheUUID,p.pipelineCacheUUID,VK_UUID_SIZE)){n=data.size();out.fixup=true;}
             }
-            data.resize(n);out.status=cache_file_write(path,data)?1:-1;
+            data.resize(n);out.bytes=n;out.status=cache_file_write(path,data)?1:-1;
         }catch(...){out.status=-1;}
         return out;
     }
@@ -293,7 +301,7 @@ private:
     std::future<PipelineCacheSave> pipeline_cache_saving;
     void pipeline_cache_saved(const PipelineCacheSave& r)noexcept{
         if(r.fixup)++compile_stats.cache_driver_size_fixups;
-        if(r.status>0){++compile_stats.pipeline_cache_saves;try{trim_disk_cache(0);}catch(...){cache_io_error();}}
+        if(r.status==1){pipeline_cache_file_bytes=r.bytes;++compile_stats.pipeline_cache_saves;try{trim_disk_cache(0);}catch(...){cache_io_error();}}
         // A failed snapshot (driver query, allocation, file write) leaves the cache unsaved: it stays dirty, so the next periodic
         // save (still throttled by cache_saved_at) or the forced save at shutdown retries. Creations during the save set dirty anyway.
         else if(r.status<0){pipeline_cache_dirty=true;cache_io_error();}
@@ -306,11 +314,11 @@ private:
     void save_pipeline_cache(bool force=false)noexcept{
         collect_pipeline_cache_save(force);
         if(!pipeline_cache || !pipeline_cache_dirty || pipeline_cache_path.empty())return;
-        if(!force && (elapsed_ns(cache_saved_at)<UINT64_C(2000000000) || pipeline_cache_saving.valid()))return;
+        if(!force && (elapsed_ns(cache_saved_at)<pipeline_cache_save_s*UINT64_C(1000000000) || pipeline_cache_saving.valid()))return;
         pipeline_cache_dirty=false;cache_saved_at=std::chrono::steady_clock::now();
-        if(force){pipeline_cache_saved(write_pipeline_cache(device,physical,pipeline_cache,pipeline_cache_path));return;}
-        try{pipeline_cache_saving=std::async(std::launch::async,[device=device,physical=physical,cache=pipeline_cache,path=pipeline_cache_path]{
-                anyps3_slice::compute_thread();return write_pipeline_cache(device,physical,cache,path);});}
+        if(force){pipeline_cache_saved(write_pipeline_cache(device,physical,pipeline_cache,pipeline_cache_path,pipeline_cache_file_bytes));return;}
+        try{pipeline_cache_saving=std::async(std::launch::async,[device=device,physical=physical,cache=pipeline_cache,path=pipeline_cache_path,known=pipeline_cache_file_bytes]{
+                anyps3_slice::compute_thread();return write_pipeline_cache(device,physical,cache,path,known);});}
         catch(...){pipeline_cache_dirty=true;cache_io_error();}
     }
 public:

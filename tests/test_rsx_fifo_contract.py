@@ -11,6 +11,11 @@ them green. They hold for the scalar consumer in rsx.py.
   plain case (GET < PUT), an observer on the guest memory records every read; none may touch the unpublished intervals
   (the free area between PUT and GET, the bytes behind the wrap jump, and the bytes at and after PUT).
 * completion_is_visible_after_get_: a semaphore/reference value appears only after GET has moved past its packet.
+* late_fetch_: the store order of ACIT's block mover (0x5f4900..0x5f4964): the reader stands on a jump back when PUT moves on, and the game
+  reuses that memory at once. A reader that comes later must still take the jump, through the inline store path and without it. A
+  method header is read from memory as before, a jump to itself is fetched again after the guest patched it.
+* flight_recorder_: a stop prints the commands and jumps that led to it once, tells a header overwritten after it was read and a word
+  that still changes, and a long semaphore wait does not push the history out.
 """
 import os
 from pathlib import Path
@@ -114,7 +119,61 @@ static void completion_is_visible_after_get_(){
  assert(stopped && m.load(gpu.dma+0x44,4)==put_at+8);
  std::puts("PASS a completion becomes visible only after GET has left its packet");
 }
-int main(){try{completion_is_visible_after_get_();next_header_and_payload_rewritten_();reads_stay_in_published_tail_(false);reads_stay_in_published_tail_(true);}catch(const std::exception& e){std::fprintf(stderr,"FAIL %s\n",e.what());return 1;}}
+// The guest's stores go through ppu_store, as in translated code; `sections` runs them in an active inline section.
+static void late_fetch_(bool sections){
+ PpuState s;setup_fifo(s);auto& m=s.memory;auto& gpu=s.rsx;
+ const std::uint32_t frame=BASE,next=BASE+0x8000,arena=BASE+0x4000,back=arena+0x10;const std::uint64_t PUT=gpu.dma+0x40,GET=gpu.dma+0x44;
+ m.store(GET,4,frame);m.store(PUT,4,frame);
+ if(sections){m.enable_concurrency();m.enable_page_broker();if(!m.parallel->asymmetric){std::puts("PASS skipped: no membarrier");return;}}
+ m.watch_store(PUT,[&]{rsx_fifo_latch_jump(gpu,m);});
+ auto guest=[&](std::uint64_t ea,std::uint32_t v){if(sections){m.inline_resume();assert(m.inline_view.active);}ppu_store<4>(s,ea,v);if(sections)assert(m.inline_view.active);};
+ auto word=[&](std::uint32_t at,std::uint32_t v){guest(0x70000000+std::uint64_t(at),v);};
+ auto run=[&]{m.inline_suspend();rsx_run_impl(s,64);return std::uint32_t(m.load(GET,4));};
+ word(frame,(1u<<18)|0x1a00);word(frame+4,0x11);word(frame+8,0x20000000u|next);word(next,(1u<<18)|0x1a04);word(next+4,0x22);
+ // The list: two packets and a jump back; the first word of the frame becomes a jump to it.
+ word(arena,(1u<<18)|0x1a08);word(arena+4,0x33);word(arena+8,(1u<<18)|0x1a0c);word(arena+12,0x44);word(back,0x20000000u|frame);
+ word(frame,0x20000000u|arena);guest(PUT,back);
+ if(run()!=back)throw std::runtime_error("the list was not executed");
+ guest(PUT,frame);word(frame,(1u<<18)|0x1a00);guest(PUT,next+8);word(back,0x40044900);word(back+4,0x005077a2);   // no wait anywhere
+ if(run()!=next+8)throw std::runtime_error("the late reader did not reach PUT");
+ if(reg(s,0x1a00)!=0x11 || reg(s,0x1a04)!=0x22 || reg(s,0x1a08)!=0x33 || reg(s,0x1a0c)!=0x44)throw std::runtime_error("late reader executed the wrong packets");
+ if(gpu.fifo_late_fetches!=1 || gpu.commands!=7)throw std::runtime_error("late fetches "+std::to_string(gpu.fifo_late_fetches)+", commands "+std::to_string(gpu.commands));
+ // A method header rewritten together with its payload before the reader comes: both from memory.
+ const std::uint32_t at=next+8;word(at,(1u<<18)|0x1a10);word(at+4,1);guest(PUT,at+8);word(at,(1u<<18)|0x1a14);word(at+4,0x55);
+ if(run()!=at+8 || reg(s,0x1a14)!=0x55 || reg(s,0x1a10)!=0xdeadc0deu)throw std::runtime_error("a rewritten method packet was not read from memory");
+ // A jump to itself holds the reader until the guest patches it.
+ const std::uint32_t hold=at+8;word(hold,0x20000000u|hold);guest(PUT,hold+8);
+ if(run()!=hold || run()!=hold)throw std::runtime_error("a jump to itself did not hold the reader");
+ word(hold+4,0x66);word(hold,(1u<<18)|0x1a18);
+ if(run()!=hold+8 || reg(s,0x1a18)!=0x66)throw std::runtime_error("the patched jump was not fetched again");
+ m.watch_store(UINT64_MAX,nullptr);
+ std::printf("PASS a jump at the end of the queue is taken as it was when PUT moved (%s stores)\n",sections?"inline":"plain");
+}
+// Expected lines are written by hand from the stream below.
+static void flight_recorder_(){
+ PpuState s;setup_fifo(s);auto& m=s.memory;auto& gpu=s.rsx;gpu.device=0x70000000;const unsigned area=0x2000;
+ put(s,BASE,{(1u<<18)|0x1a00,1,0x20000000u|(BASE+0x100)});                                            // packet, jump
+ put(s,BASE+0x100,{(1u<<18)|0x60,0x56616660,(1u<<18)|0x64,area,(1u<<18)|0x68,7});                     // wait for label == 7
+ put(s,BASE+0x118,{0x40044900,0x005077a2});                                                           // the stop of run u2
+ m.store(0x70000000+area,4,0);m.store(gpu.dma+0x44,4,BASE);m.store(gpu.dma+0x40,4,BASE+0x120);
+ for(unsigned i=0;i<20000;++i)rsx_run_impl(s,64);
+ const auto& flight=*static_cast<const RsxFlight*>(gpu.flight.get());
+ if(flight.packet_count!=5 || flight.flow_count!=3)throw std::runtime_error("polling a semaphore filled the recorder: "+std::to_string(flight.packet_count)+" packets, "+std::to_string(flight.flow_count)+" events");
+ m.store(0x70000000+area,4,7);
+ auto* busy=reinterpret_cast<std::uint32_t*>(host(s,BASE+0x140));
+ auto& recorder=*static_cast<RsxFlight*>(gpu.flight.get());recorder.dumped=true;   // the dump is made below, after the overwrite
+ bool stopped=false;try{rsx_run_impl(s,64);}catch(const std::exception&){stopped=true;}
+ assert(stopped);
+ put(s,BASE+0x118,{0x40044904});      // memory holds another command than the one that was read
+ std::atomic<bool> writing{true},started{false};
+ std::thread writer([&]{std::uint32_t n=0;while(writing){__atomic_store_n(busy,++n,__ATOMIC_RELAXED);started=true;std::this_thread::sleep_for(std::chrono::microseconds(200));}});
+ while(!started)std::this_thread::yield();
+ recorder.dumped=false;rsx_flight_dump(gpu,m,recorder);writing=false;writer.join();
+ stopped=false;try{rsx_run_impl(s,64);}catch(const std::exception&){stopped=true;}   // a second failure prints nothing more
+ assert(stopped);
+ std::puts("PASS the flight recorder survived a long wait");
+}
+int main(){try{if(std::getenv("FLIGHT")){flight_recorder_();return 0;}if(std::getenv("LATE")){late_fetch_(false);return 0;}late_fetch_(false);late_fetch_(true);completion_is_visible_after_get_();next_header_and_payload_rewritten_();reads_stay_in_published_tail_(false);reads_stay_in_published_tail_(true);}catch(const std::exception& e){std::fprintf(stderr,"FAIL %s\n",e.what());return 1;}}
 '''
 
 
@@ -134,7 +193,28 @@ class RsxFifoContractTests(unittest.TestCase):
             env = dict(os.environ, ANYPS3_VK_DEVICE='lavapipe', VK_DRIVER_FILES='/usr/share/vulkan/icd.d/lvp_icd.json')
             result = subprocess.run([str(root / 'test')], env=env, capture_output=True, text=True, timeout=300)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(result.stdout.count('PASS '), 4, result.stdout)
+            self.assertEqual(result.stdout.count('PASS '), 6, result.stdout)
+            self.assertEqual(result.stderr.count('RSX FLIGHT stop'), 1, result.stderr)   # the explicit stop of the release test
+            # Without the latch the same stream ends in the stop of run 1086u2.
+            result = subprocess.run([str(root / 'test')], env=dict(env, LATE='1', ANYPS3_RSX_FIFO_LATCH='0'), capture_output=True, text=True, timeout=300)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn('FAIL unimplemented native RSX method 18688', result.stderr)
+            result = subprocess.run([str(root / 'test')], env=dict(env, FLIGHT='1'), capture_output=True, text=True, timeout=300)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            lines = [line[len('RSX FLIGHT '):] for line in result.stderr.splitlines() if line.startswith('RSX FLIGHT ')]
+            self.assertEqual([line.split()[0] for line in lines].count('stop'), 1, result.stderr)
+            self.assertTrue(lines[0].startswith('stop io=00020118 header=40044900 cached_put=00020120 '), lines[0])
+            flow = [line.split(' ', 3)[3] for line in lines if line.startswith('flow ')]
+            self.assertEqual(flow, ['start io=00020000 value=00020120', 'jump io=00020008 value=00020100',
+                                    'wait io=00020110 value=00000007'])
+            packets = [line.split()[1:3] for line in lines if line.startswith('packet ')]
+            self.assertEqual(packets, [['io=00020000', 'header=00041a00'], ['io=00020008', 'header=20020100'],
+                                       ['io=00020100', 'header=00040060'], ['io=00020108', 'header=00040064'],
+                                       ['io=00020110', 'header=00040068'], ['io=00020118', 'header=40044900']])
+            self.assertIn('header read=40044900 now=40044904 CHANGED', lines)
+            late = [line for line in lines if line.startswith('late write')]
+            self.assertEqual([line.split()[2] for line in late], ['io=00020140'])
+            self.assertEqual(lines[-1], 'end late_writes=1')
 
 
 if __name__ == '__main__':

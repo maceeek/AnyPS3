@@ -1,5 +1,15 @@
 # Handoff to the next instance
 
+## State — 2026-12-24 (PC)
+
+- **Level bot:** goal reached; second version 7 of 7 uninterrupted runs, 0–3 deaths ([record](experiments/2026-12-23-level-bot.md)). Merged to `main` (PR #24).
+- **Stop 18688:** cause found and fixed, with a queue recorder, SPU barrier commands, 64-bit flip times, cache clean-up and far fewer disk writes
+  ([record](experiments/2026-12-24-flight-recorder.md)). Build **1091**. In the same PR.
+- **2026-12-25:** 17 more silent runs of 1091, all completed, no game stop. Third bot version waits for machines that
+  keep coming back: 1 of 7 runs instead of 5 of 7 searched the debris area again; a gain in time is likely but not proven.
+- **Open:** the new rule may visit machines that lead nowhere first (run g1); `--memory` without a gain.
+- **Rebuild GUI builds:** the step limit of 10^12 ended the game after about 25 min.
+
 ## State — 2026-12-23 (PC)
 
 - **1440p walk:** build 1068 **59.43 / 59.54 FPS** (99.5–99.6 % one-vblank) on the original route, so the 59.7 mean is missed. Read

@@ -51,6 +51,28 @@ class SpuListStallTests(unittest.TestCase):
  fault([&]{list(2,3);});
 ''')
 
+    def test_barrier_eieio_and_sync(self):
+        # CBEA v1.02 table 7-4 (PDF p.60): the three commands order transfers, move nothing and complete like any tagged command.
+        test_runtime_objects.RuntimeObjectsTests().run_native(r'''
+ (void)call;NativeSpu::Thread t;std::vector<std::uint8_t> storage(0x40000);auto* ls=storage.data();
+ for(unsigned i=0;i<0x40;i+=4)mem.store(0x10100+i,4,0xa0000000u+i);
+ auto command=[&](unsigned local,unsigned ea,unsigned size,unsigned tag,unsigned op){spu_write_channel(s,t,ls,16,local);spu_write_channel(s,t,ls,17,0);
+   spu_write_channel(s,t,ls,18,ea);spu_write_channel(s,t,ls,19,size);spu_write_channel(s,t,ls,20,tag);spu_write_channel(s,t,ls,21,op);};
+ for(unsigned op:{0xc0u,0xc8u,0xccu}){
+   std::fill(storage.begin(),storage.end(),0);const auto before=storage;
+   command(0x2000,0x10100,0x10,4,op);assert(storage==before && mem.load(0x10100,4)==0xa0000000u);   // no transfer despite a size
+   spu_write_channel(s,t,ls,22,1u<<4);spu_write_channel(s,t,ls,23,2);assert(spu_read_channel(s,t,24)==(1u<<4));
+   command(0x2000,0x10100,0x10,4,0x40);assert(spu_load_word(ls+0x2000)==0xa0000000u);
+   fault([&]{command(0,0,0,32,op);});}
+ for(unsigned op:{0xc1u,0xc4u,0xcdu})fault([&]{command(0,0,0,4,op);});                                // neighbours stay explicit stops
+ // A list that stalled on tag 3: barrier would wait for it, the tag-group commands only on tag 3.
+ const std::uint8_t list[16]={0x80,0,0,0x10,0,1,1,0, 0,0,0,0x10,0,1,1,0x10};std::copy_n(list,16,ls+0x1000);
+ command(0x2000,0x1000,16,3,0x44);
+ fault([&]{command(0,0,0,4,0xc0);});fault([&]{command(0,0,0,3,0xc8);});fault([&]{command(0,0,0,3,0xcc);});
+ command(0,0,0,4,0xc8);command(0,0,0,4,0xcc);
+ spu_write_channel(s,t,ls,26,3);command(0,0,0,4,0xc0);
+''')
+
 
 if __name__ == '__main__':
     unittest.main()

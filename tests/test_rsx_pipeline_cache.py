@@ -140,7 +140,7 @@ static void persist(unsigned keys){
 // failed background save has been collected (cache_io_errors rises above the count after the synchronous SPIR-V writes); only then
 // is write access restored. The old code (dirty cleared before the save) then never writes the file.
 static void save_retry(){
- setenv("ANYPS3_RSX_HOST_PROFILE","1",1);const std::filesystem::path dir=std::filesystem::path(std::getenv("ANYPS3_CACHE_ROOT"))/"vk";
+ setenv("ANYPS3_RSX_HOST_PROFILE","1",1);setenv("ANYPS3_RSX_PIPELINE_SAVE_S","2",1);const std::filesystem::path dir=std::filesystem::path(std::getenv("ANYPS3_CACHE_ROOT"))/"vk";
  {NativeVulkan vk;assert(std::filesystem::is_directory(dir));
   std::filesystem::permissions(dir,std::filesystem::perms::owner_read|std::filesystem::perms::owner_exec);
   auto b=vk.graphics_batch(1024*1024);auto s=simple_state();
@@ -329,6 +329,11 @@ class PipelineCacheTests(unittest.TestCase):
             self.assertIn('PASS persist 200 pipelines rotations=0 load_bytes=0', run('persist', '200'))
             saved = next((persist_root / 'vk').glob('pipeline-*.bin')).stat().st_size - 16
             self.assertIn(f'PASS persist 20 pipelines rotations=0 load_bytes={saved}', run('persist', '20'))
+            # A session that adds nothing leaves the file alone (a save would replace it: temporary file + rename = new inode).
+            before = next((persist_root / 'vk').glob('pipeline-*.bin')).stat()
+            run('persist', '200')
+            after = next((persist_root / 'vk').glob('pipeline-*.bin')).stat()
+            self.assertEqual((after.st_ino, after.st_size), (before.st_ino, before.st_size))
             # A failed background save stays dirty and is retried by the forced save at shutdown.
             retry_root = root / 'retry'
             env['ANYPS3_CACHE_ROOT'] = str(retry_root)
@@ -343,6 +348,19 @@ class PipelineCacheTests(unittest.TestCase):
                 result = subprocess.run([str(root / 'test'), 'persist', str(keys)], env=gpu_env, capture_output=True, text=True, timeout=300)
                 files = list((root / f'persist-{keys}' / 'vk').glob('pipeline-*.bin'))
                 print(f'pipeline cache bytes for {keys} pipelines on the hardware device: {files[0].stat().st_size if files else None} (rc {result.returncode})')
+            # New pipelines in a later session reach the file, on a driver whose cache grows with them; repeating them does not touch it.
+            files = {keys: list((root / f'persist-{keys}' / 'vk').glob('pipeline-*.bin')) for keys in (100, 200)}
+            if files[100] and files[200] and files[200][0].stat().st_size > files[100][0].stat().st_size:
+                small = files[100][0].stat()
+                gpu_env.update(ANYPS3_CACHE_ROOT=str(root / 'persist-100'))
+                states = []
+                for _ in range(2):
+                    result = subprocess.run([str(root / 'test'), 'persist', '200'], env=gpu_env, capture_output=True, text=True, timeout=300)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    states.append(files[100][0].stat())
+                self.assertGreater(states[0].st_size, small.st_size)
+                self.assertEqual((states[1].st_ino, states[1].st_size), (states[0].st_ino, states[0].st_size))
+                print('pipeline cache growth and unchanged file verified on the hardware device')
             cache_root = env['ANYPS3_CACHE_ROOT']
             blocked = root / 'not-a-directory'
             blocked.write_text('cache is optional')
