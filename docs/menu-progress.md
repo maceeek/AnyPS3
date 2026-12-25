@@ -25,5 +25,6 @@ progress log up to 2026-11-01 (every build, stop and wave) is archived as
 | 2026-12-23 | 1069 | Compiler trial: Clang 23.1.7 runs the game, no gain visible in one walk each; GCC stays. Manager UI rework and the package-installing installer merged (PR #18, #19). Old builds and superseded documents cleaned up. |
 | 2026-12-23 | 1070 | Render scale 1.5 (1080p) in the runtime, manager and GUI: walks at 59.44 / 59.52 FPS; 1440p with the same build 59.55 / 59.52. |
 | 2026-12-24 | 1071–1086 | **The first level is completed by a program**, 3 of 3 autonomous runs (671–738 s, 5–7 deaths); second version with fighting 7 of 7 uninterrupted runs, 0–3 deaths; then `zolar_forest` runs. Vertex-program and texture stops fixed on the way; the 25-minute step limit removed. |
+| 2026-12-24 | 1088–1091 | The rare stop 18688 explained and fixed: the RSX reader came late to a jump the game had already overwritten; provoked with an artificial delay, gone with the fix. Queue recorder for later stops. Pipeline cache no longer rewritten every 2 s: 61–76 MB instead of 3.4–4.2 GB written per level run. |
 
 A physical gamepad works according to the user (2026-12-23). Not reached yet: a mean of 59.7 FPS at 1440p on the original route (respawn hitches).
