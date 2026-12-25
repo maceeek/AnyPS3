@@ -1,0 +1,39 @@
+#!/bin/bash
+# Compiler front for the native tests (see ../README.md). Without ANYPS3_SANITIZE it is the real compiler, unchanged.
+# With ANYPS3_SANITIZE=asan|tsan it appends the sanitizer flags to every compile and link; appended flags win over the test's own.
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+name=$(basename "$0")
+real=${ANYPS3_SANITIZE_CXX:-}
+if [ -z "$real" ]; then
+    IFS=: read -ra dirs <<< "$PATH"
+    for d in "${dirs[@]}"; do
+        [ "$(cd "$d" 2>/dev/null && pwd)" = "$here" ] && continue
+        [ -x "$d/$name" ] && { real=$d/$name; break; }
+    done
+fi
+[ -n "$real" ] || { echo "sanitize: no real $name on PATH" >&2; exit 127; }
+mode=${ANYPS3_SANITIZE:-}
+[ -n "$mode" ] || exec "$real" "$@"
+# Clang by default: with the same tests it needs about a third of GCC's time and memory here, and its ThreadSanitizer
+# keeps [[gnu::musttail]]. Queries must see the same compiler: the build picks GCC-only flags from --version. ANYPS3_SANITIZE_CXX selects another compiler.
+[ -z "${ANYPS3_SANITIZE_CXX:-}" ] && command -v clang++ >/dev/null && real=$(command -v clang++)
+for a in "$@"; do   # queries and preprocessing are not builds
+    case $a in -E|-M|-MM|--version|-v|-dump*|-print-*|-fsyntax-only) exec "$real" "$@";; esac
+done
+gcc=(); "$real" --version | grep -q clang || gcc=(-Dmusttail=anyps3_no_tail -Wno-tsan)
+common=(-g1 -fno-omit-frame-pointer "${ANYPS3_SANITIZE_OPT:--O1}" -w -Wno-error)
+case $mode in
+    asan) flags=(-fsanitize=address,undefined,float-cast-overflow -fsanitize-recover=all
+                 -D_GLIBCXX_ASSERTIONS -D_GLIBCXX_SANITIZE_VECTOR);;
+    tsan) flags=(-fsanitize=thread "${gcc[@]}");;
+    *) echo "sanitize: ANYPS3_SANITIZE must be asan or tsan, not '$mode'" >&2; exit 2;;
+esac
+# Keep the generated sources: the tests delete theirs, and run.py maps report lines back to anyps3/*.py with them.
+if [ -n "${ANYPS3_SANITIZE_SOURCES:-}" ]; then
+    for a in "$@"; do
+        case $a in *.cpp) [ -f "$a" ] && {
+            full=$(realpath "$a"); key=$(printf %s "$full" | sha256sum | cut -c1-24)
+            gzip -1c "$full" > "$ANYPS3_SANITIZE_SOURCES/$key.gz.$$" && mv "$ANYPS3_SANITIZE_SOURCES/$key.gz.$$" "$ANYPS3_SANITIZE_SOURCES/$key.gz"; };; esac
+    done
+fi
+exec "$real" "$@" "${common[@]}" "${flags[@]}"

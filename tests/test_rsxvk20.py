@@ -25,9 +25,10 @@ static void packed20(){
   const unsigned bpp=rsxdraw::color_bytes(c.format);s.memory.store(0xc0100000, bpp,0x11223344);
   rsx_clear_surface(s,0xf0);assert(s.rsx.cpu_clears==0 && s.rsx.renderer->graphics_full_clears==1);
   {GuestMemory::ObserverPause pause(s.memory);assert(s.memory.load(0xc0100000,bpp)==(bpp==1?0x44u:bpp==2?0x3344u:0x11223344u));}
-  scope.session.flush();assert(s.memory.load(0xc0100000,bpp)==c.full);
+  // The load below evicts the surface from the session, so its image is kept here for the raw comparison.
+  scope.session.flush();const auto image=scope.session.surfaces.front().image;assert(s.memory.load(0xc0100000,bpp)==c.full);
   if(bpp<4 && rsxgraphics::color_format(c.format)==VK_FORMAT_R32_UINT){
-   auto& vk=*s.rsx.renderer;const auto at=vk.graphics_transfer(*scope.session.batch,scope.session.surfaces.front().image,VK_IMAGE_ASPECT_COLOR_BIT,4);
+   auto& vk=*s.rsx.renderer;const auto at=vk.graphics_transfer(*scope.session.batch,image,VK_IMAGE_ASPECT_COLOR_BIT,4);
    vk.graphics_finish(*scope.session.batch);unsigned raw=0;std::memcpy(&raw,static_cast<const char*>(scope.session.batch->map)+at,4);assert(raw==c.full);vk.graphics_reset(*scope.session.batch);
   }
   r[0x1d90]=0x12345678;r[0x8c0]=(3<<16)|1;r[0x8c4]=(2<<16)|1;rsx_clear_surface(s,c.mask);scope.session.flush();

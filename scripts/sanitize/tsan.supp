@@ -1,0 +1,12 @@
+# ThreadSanitizer suppressions. Every entry needs a reason and must not cover the runtime's own state.
+
+# A guest page protected by HostGuard is synchronized inside the SIGSEGV handler, which allocates and calls Vulkan. The signal is
+# synchronous: it is raised by the runtime's own load or store of guest memory, never from inside malloc or the driver, so the
+# interrupted code holds none of their locks. This type covers only "signal-unsafe call"; races in the same functions are reported.
+signal:GuestMemory::HostGuard::fault
+
+# Mesa lavapipe destroys a fence that another of its own threads has just unlocked (its reference counting is not visible here).
+race:lp_fence_destroy
+
+# SDL3 takes its joystick lock and its event queue lock in both orders inside its own calls.
+deadlock:SDL_LockJoysticks_REAL
