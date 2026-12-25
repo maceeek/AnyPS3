@@ -940,7 +940,7 @@ struct Session {
             std::array<std::uint8_t,24> bytes{};
             if(label.kind==1){
                 if(claim)claim->snapshot_into(label.mapping,0,24,bytes.data());else label.mapping.read(0,bytes.data(),24);
-                write_be(bytes.data(),8,timebase_ticks());write_be(bytes.data()+16,4,label.value);write_be(bytes.data()+8,4,read_be(bytes.data()+8,4)|0x80000000u);
+                write_be64(bytes.data(),timebase_ticks());write_be(bytes.data()+16,4,label.value);write_be(bytes.data()+8,4,read_be(bytes.data()+8,4)|0x80000000u);
             }else if(label.kind==2){
                 if(label.event_flags){if(!state.event)throw std::runtime_error("RSX completion has no event transport");
                     const bool claimed=bool(claim);claim.reset();
@@ -951,7 +951,7 @@ struct Session {
                 unsigned value=unsigned(count);if(label.value>1)value=label.value==5?((value || !label.active || !label.stats)?0u:0xffffu):((label.active && label.stats)?0xffffffffu:0u);
                 const auto now=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
                 state.rsx.report_timestamp=std::max(now,state.rsx.report_timestamp+1);
-                write_be(bytes.data(),8,state.rsx.report_timestamp);write_be(bytes.data()+8,4,value);
+                write_be64(bytes.data(),state.rsx.report_timestamp);write_be(bytes.data()+8,4,value);
             }else write_be(bytes.data(),4,label.value);
             if(claim)claim->commit(label.mapping,0,bytes.data(),label.size);else label.mapping.write(0,bytes.data(),label.size);
         }

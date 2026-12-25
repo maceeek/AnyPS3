@@ -492,6 +492,7 @@ class Program:
                       '        if(state.rsx.dma)std::fprintf(stderr,"RSX status packets=%" PRIu64 " registers=%zu get=%08" PRIx64 " put=%08" PRIx64 " reference=%08" PRIx64 "\\n",state.rsx.commands,state.rsx.registers.size(),state.memory.load(state.rsx.dma+0x44,4),state.memory.load(state.rsx.dma+0x40,4),state.memory.load(state.rsx.dma+0x48,4));',
                       '        std::fprintf(stderr,"RSX rendered clears=%" PRIu64 " presented_frames=%" PRIu64 "\\n",state.rsx.rendered_clears,state.present.presented_frames);',
                       '        std::fprintf(stderr,"RSX captured_frames=%" PRIu64 " flips=%" PRIu64 " draws=%" PRIu64 " vblank_ticks=%" PRIu64 "\\n",state.rsx.captured_frames,state.rsx.flips,state.rsx.draw.draws,state.rsx.vblank_ticks);',
+                      '        std::fprintf(stderr,"RSX FIFO latched=%" PRIu64 " late_fetches=%" PRIu64 "\\n",state.rsx.fifo_latched,state.rsx.fifo_late_fetches);',
                       '        if(state.rsx.diag_skipped)std::fprintf(stderr,"RSX DIAGNOSTIC RUN: %" PRIu64 " unsupported RSX operations were skipped (ANYPS3_RSX_DIAG_SKIP=1); not evidence\\n",state.rsx.diag_skipped);',
                       "        return 1;", "    }", "}", ""])
         return dict(header=header, declarations=declarations, spu_helpers=spu_helpers,

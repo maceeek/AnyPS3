@@ -209,6 +209,26 @@ extern "C" ssize_t read(int fd,void* p,std::size_t n){if(cold && disk())return -
  std::filesystem::remove_all(parent);
 ''')
 
+    def test_cache_of_a_dead_session_is_removed_and_a_live_one_kept(self):
+        # A killed game leaves 300-500 MB behind; the next mount removes it. Another running game and anything else in the root stay.
+        test_runtime_objects.RuntimeObjectsTests().run_native(r'''
+ (void)call;(void)mem;char parent[]="/tmp/anyps3-cache-test-XXXXXX";assert(::mkdtemp(parent));const std::filesystem::path root(parent);
+ auto fill=[&](const char* name){std::filesystem::create_directories(root/name/"sub");std::ofstream(root/name/"sub/data")<<"x";};
+ fill("anyps3-session-dead00");fill("anyps3-session-live00");fill("anyps3-abcdef");fill("vk");fill("anyps3-session-longer-name");
+ fill("outside");std::filesystem::create_directory_symlink(root/"outside",root/"anyps3-session-link00");
+ const int held=::open((root/"anyps3-session-live00").c_str(),O_RDONLY|O_DIRECTORY);assert(held>=0 && ::flock(held,LOCK_EX|LOCK_NB)==0);
+ auto live=std::make_unique<NativeFilesystem>();live->configure_cache(parent);assert(live->mount_cache("a")==0);const auto live_path=live->cache;
+ fill("anyps3-session-dead01");
+ s.fs.configure_cache(parent);assert(s.fs.mount_cache("b")==0);
+ auto there=[&](const char* name){return std::filesystem::exists(root/name/"sub/data");};
+ assert(!std::filesystem::exists(root/"anyps3-session-dead00") && !std::filesystem::exists(root/"anyps3-session-dead01"));
+ assert(there("anyps3-session-live00") && there("anyps3-abcdef") && there("vk") && there("anyps3-session-longer-name") && there("outside") && there("anyps3-session-link00"));
+ assert(std::filesystem::exists(live_path) && std::filesystem::exists(s.fs.cache) && live_path!=s.fs.cache);
+ ::close(held);live.reset();                                   // both processes are gone now
+ assert(s.fs.mount_cache("c")==0);assert(!std::filesystem::exists(live_path) && !std::filesystem::exists(root/"anyps3-session-live00") && std::filesystem::exists(s.fs.cache));
+ std::filesystem::remove_all(parent);
+''')
+
     def test_real_file_metadata_and_malformed_sfo(self):
         source='''#include <array>
 #include <cstdint>

@@ -1154,9 +1154,9 @@ TYPES = RESERVATION_WAIT_TYPES + r'''
     // (table[i] at base-pages+i), so translated code reaches both from one
     // pointer: base[(ea>>12)-pages] is the blocker of guest page ea>>12.
     struct InlineFlat {
-        static constexpr std::uint8_t no_load=1,no_store=2,claimed=4,observed=8,tracked=16,dirty=32;
+        static constexpr std::uint8_t no_load=1,no_store=2,claimed=4,observed=8,tracked=16,dirty=32,watched=64;
         static constexpr std::uint8_t load_block=no_load|claimed|observed;
-        static constexpr std::uint8_t store_block=no_store|claimed|observed|tracked|dirty;
+        static constexpr std::uint8_t store_block=no_store|claimed|observed|tracked|dirty|watched;
         static constexpr std::uint64_t pages=std::uint64_t(1)<<20,reserve=(std::uint64_t(1)<<32)+0x10000;
         using Table=std::atomic<std::uint8_t>;
         static_assert(sizeof(Table)==1 && alignof(Table)==1,"one blocker byte per guest page");
@@ -1196,6 +1196,21 @@ TYPES = RESERVATION_WAIT_TYPES + r'''
         InlineEnabled& operator=(const InlineEnabled&){value.store(false);return *this;}
         bool load(std::memory_order order)const{return value.load(order);}void store(bool v,std::memory_order order){value.store(v,order);}
     } inline_enabled;
+    // One guest word whose translated stores call `before` ahead of the store (the RSX PUT register, rsx.py). Its page is marked
+    // `watched`, so the inline path hands every store to it to ppu_store_slow / ppu_write_bytes_slow, which make this test; loads stay
+    // inline. Set and cleared by the memory owner outside a section.
+    struct StoreWatch {
+        std::uint64_t address=UINT64_MAX;std::function<void()> before;
+        StoreWatch()=default;StoreWatch(const StoreWatch&){}StoreWatch& operator=(const StoreWatch&){address=UINT64_MAX;before=nullptr;return *this;}
+        [[gnu::always_inline]] bool hit(std::uint64_t ea,unsigned size)const{return ea<address+4 && address<ea+size && address!=UINT64_MAX;}
+    } store_watch;
+    void watch_store(std::uint64_t address,std::function<void()> before){
+        inline_suspend();const auto old=store_watch.address;
+        store_watch.address=address;store_watch.before=std::move(before);
+        auto& f=inline_flat;std::lock_guard<std::mutex> lock(f.mutex);if(!f.table)return;
+        if(old!=UINT64_MAX)f.table[old>>12].fetch_and(static_cast<std::uint8_t>(~InlineFlat::watched),std::memory_order_seq_cst);
+        if(address!=UINT64_MAX)f.table[address>>12].fetch_or(InlineFlat::watched,std::memory_order_seq_cst);
+    }
     struct InlineCounters {std::uint64_t medium_loads=0,medium_stores=0,slow_loads=0,slow_stores=0,claim_clears=0,resumes=0,blocked_resumes=0;} inline_counters;
     // One host access of exactly N bytes, byte-reversed. With MOVBE the load or
     // store and the swap are one instruction: asm volatile, like the volatile
@@ -1300,6 +1315,7 @@ TYPES = RESERVATION_WAIT_TYPES + r'''
                 std::uint8_t page=bits;
                 if(const auto* cell=page_broker.cell((map.host>>12)+i))if(cell->state.load(std::memory_order_acquire)&PageBroker::claimed)page|=InlineFlat::claimed;
                 if(state)for(std::uint64_t line=i*32;line<(i+1)*32 && line<state->versions.size();++line)if(state->tracked[line].load(std::memory_order_acquire)){page|=InlineFlat::tracked;break;}
+                if(store_watch.address!=UINT64_MAX && (map.guest>>12)+i==store_watch.address>>12)page|=InlineFlat::watched;
                 f.table[(map.guest>>12)+i].store(page,std::memory_order_relaxed);
             }
         }

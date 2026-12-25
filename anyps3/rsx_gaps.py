@@ -11,6 +11,7 @@ CPP = r'''
 static std::uint32_t float_bits(float f){std::uint32_t b;std::memcpy(&b,&f,4);return b;}
 static unsigned read_be(const std::uint8_t* p,unsigned n){unsigned v=0;for(unsigned i=0;i<n;++i)v=(v<<8)|p[i];return v;}
 static void write_be(std::uint8_t* p,unsigned n,unsigned v){for(unsigned i=0;i<n;++i)p[i]=v>>(8*(n-1-i));}
+[[maybe_unused]] static void write_be64(std::uint8_t* p,std::uint64_t v){for(unsigned i=0;i<8;++i)p[i]=std::uint8_t(v>>(8*(7-i)));}
 static Vec4 lit_value(const Vec4& x){
     return {1,std::max(0.f,x[0]),x[0]>0?std::pow(std::max(1.e-10f,x[1]),x[3]):0.f,1};
 }

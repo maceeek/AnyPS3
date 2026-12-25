@@ -66,6 +66,19 @@ static void immediate_(){
  std::puts("PASS immediate GPU VP and clipping with fixed interior color");
 }
 
+static std::uint64_t steady_ns(){return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
+// The driver's last-flip record starts with the 64-bit time base (79.8 MHz): a deferred flip must store all of it. The machine's
+// clock alone cannot show a lost high half within the first 54 s after boot; the expected value is computed from the same clock.
+static void flip_time(){
+ PpuState s;setup_draw(s,8,8,32,false);s.rsx.renderer=std::make_unique<NativeVulkan>();rsxgraphics::Session session(*s.rsx.renderer,s);session.observe();
+ s.rsx.graphics_owner=std::shared_ptr<void>(&session,[](void*){});
+ const auto ticks=[]{const auto ns=steady_ns();return ns/1000000000*79800000+ns%1000000000*79800000/1000000000;};
+ const auto before=ticks();assert(session.defer_flip(0x70008400,0x70009400,3,19,0,0));session.flush(false);const auto after=ticks();
+ const auto stored=s.memory.load(0x70008400,8);
+ if(stored<before || stored>after)throw std::runtime_error("flip time "+std::to_string(stored)+" outside "+std::to_string(before)+".."+std::to_string(after));
+ assert(s.memory.load(0x70008410,4)==3 && (s.memory.load(0x70008408,4)&0x80000000));
+ s.rsx.graphics_owner.reset();std::puts("PASS deferred flip stores the whole 64-bit time base");
+}
 static void reports_(){
  PpuState s;setup_draw(s,8,8,32,false);s.rsx.registers[0x17cc]=1;s.rsx.registers[0x1a8]=0xfeed0000;
  s.rsx.renderer=std::make_unique<NativeVulkan>();rsxgraphics::Session session(*s.rsx.renderer,s);session.observe();s.rsx.graphics_session=&session;
@@ -76,9 +89,9 @@ static void reports_(){
  s.rsx.draw.primitive=8;s.rsx.draw.ranges={{0,4}};rsx_execute_draw(s);rsx_get_report(s,0x01020010);
  rsx_get_report(s,0x02020020);rsx_get_report(s,0x05020030);
  assert(session.batch->submissions==0);s.rsx.graphics_session=nullptr;session.leave_fifo();
- session.flush(false);assert(s.memory.load(0xc0020008,4)==64);assert(session.batch->submissions==1);
+ const auto before=steady_ns();session.flush(false);const auto after=steady_ns();assert(s.memory.load(0xc0020008,4)==64);assert(session.batch->submissions==1);
  assert(s.memory.load(0xc0020018,4)==64);assert(s.memory.load(0xc0020028,4)==0);assert(s.memory.load(0xc0020038,4)==0);
- const auto timestamp=s.memory.load(0xc0020000,8);assert(timestamp>0 && s.memory.load(0xc0020010,8)>timestamp);
+ const auto timestamp=s.memory.load(0xc0020000,8);assert(timestamp>=before && timestamp<=after+4 && s.memory.load(0xc0020010,8)>timestamp);   // the whole 64-bit clock value, 4 reports 1 apart at most
  for(unsigned offset:{0u,16u,32u,48u})assert(s.memory.load(0xc002000c+offset,4)==0);
  assert(session.labels.empty());
  // A same-value label still overrides bytes covered by an earlier pending
@@ -111,7 +124,7 @@ static void reports_across_flights_(){
  if(s.rsx.report_values[0]!=128)throw std::runtime_error("report counter "+std::to_string(s.rsx.report_values[0])+", expected 128");
  s.rsx.graphics_owner.reset();std::puts("PASS reports after resets count exactly the draws since the reset, in flights and in the current batch");
 }
-int main(){try{labels(false);labels(true);label_write_and_alias();immediate_();reports_();reports_across_flights_();}catch(const std::exception& e){std::fprintf(stderr,"FAIL %s\n",e.what());return 1;}}
+int main(){try{labels(false);labels(true);label_write_and_alias();immediate_();flip_time();reports_();reports_across_flights_();}catch(const std::exception& e){std::fprintf(stderr,"FAIL %s\n",e.what());return 1;}}
 '''
 def native_source():
     return graphics_source().split('int main(int argc,char** argv)')[0] + MAIN
@@ -127,4 +140,4 @@ class DeferredLabelsTests(unittest.TestCase):
             p=subprocess.run([str(root/'test')],env=env,capture_output=True,text=True,timeout=120)
             self.assertEqual(p.returncode,0,p.stdout+p.stderr)
             self.assertNotIn('Validation Error',p.stdout+p.stderr);self.assertNotIn('Validation Warning',p.stdout+p.stderr)
-            self.assertEqual(p.stdout.count('PASS '),6)
+            self.assertEqual(p.stdout.count('PASS '),7)
