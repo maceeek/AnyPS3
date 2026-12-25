@@ -70,13 +70,17 @@ Runs without an artificial delay (time limit of the bot 1800 s; seconds include 
 | 1089 | b1–b3 | 3 of 3 | 0 | 1, 2, 1 | 1009, 1301, 938 | not measured |
 | 1090 | d1–d3 | 2 of 3 | 0 | 1, 0, 0 | 1879, 1531, 1805 | 3840, 3433, 4181 MB |
 | 1091 | e1–e3 | 3 of 3 | 0 | 4, 1, 2 | 1516, 1256, 1430 | **61, 76, 73 MB** |
+| 1091 | f1–f3 (2026-12-25) | 3 of 3 | 0 | 0, 0, 0 | 821, 749, 989 | 44, 38, 51 MB |
+| 1091 | g1–g14 (2026-12-25, two versions of the bot) | 14 of 14 | 0 | 17 in all | 743–1671 | 37–116 MB |
+
+- **Sum: 27 of 28 runs completed, no game stop.** The runs of g are listed in the [level bot record](2026-12-23-level-bot.md).
 
 - d1 is no game stop: the bot ran out of time. Its log was not kept (the script keeps such logs since then).
 - Tests: the full suite on the source of 1091 failed to compile in 111 of 239 modules (`write_be64` unused there, `-Werror`). After marking it
   `[[maybe_unused]]` those 111 pass; the other 128 had passed. Build 1091 is from before this attribute, which changes no code.
 - None of these runs reported a late fetch, so they do not show the fix at work; the proof is the section above.
-- The runs of 1090 and 1091 are slower than most earlier ones. In d2 the time went into searching and waiting at the flying debris. Whether
-  a change of this day contributes is **open**.
+- The runs of 1090 and e1–e3 are slower than most earlier ones; f and g with the same build 1091 are not. The time goes into the search at the
+  flying debris, which the runs of 1086 already show (**derived** from the logs), so the runtime changes of this day are most probably not the cause.
 
 ## Pipeline cache rewritten all the time
 

@@ -22,10 +22,26 @@ class Radar:
             c=h[-1][1];d=math.hypot(c[0]-p[0],c[2]-p[2])
             if .35<d<=r and abs(c[1]-p[1]-.8)<=up and t-h[-1][0]<1 and max(math.dist(c,v[1]) for v in h)>.3:out.append((d,i,c))
         return sorted(out)
+class Machines:
+    """Follows the big bodies and remembers where they come to rest again and again: such a thing may carry the hero, also while it is away."""
+    BIG,REST,LONG=3.5,1.0,3.0          # m; s: a rest at all, a rest long enough to step on
+    def __init__(s):s.now={};s.places={}
+    def feed(s,t,boxes):
+        for i,(c,size) in boxes.items():
+            last=s.now.get(i)
+            if last and math.dist(c,last[0])<.15:continue
+            if last and last[2]>=s.BIG and t-last[1]>=s.REST:
+                for p in s.places.setdefault(i,[]):
+                    if math.dist(p[0],last[0])<.6:p[2]+=1;p[3]=max(p[3],t-last[1]);break
+                else:s.places[i].append([last[0],last[2],1,t-last[1]])
+            s.now[i]=(c,t,size)
+    def carriers(s):
+        """[(size, body, resting place)] of those that came back to a place and stay there for a while, the largest first."""
+        return sorted(((p[1],i,p[0]) for i,l in list(s.places.items()) for p in list(l) if p[2]>1 and p[3]>=s.LONG),reverse=True)
 class Brain(Eyes):
     def __init__(s,directory,trigger,out,memory=None):
         super().__init__(directory,trigger);s.out=Path(out);s.out.mkdir(parents=True,exist_ok=False);s.trail=[];s.fight=0;s.lasthp=s.hp();s.deaths=0;s.log=open(s.out/'log.txt','w')
-        s.start=time.time();s.ground=s.back=s.near=s.pos();s.events=[];s.failed=[];s.aimed=None;s.mem=Memory(memory);s.remember();s.stuck=[];s.track=[];s.alive=True;s.radar=Radar();s.leave={};threading.Thread(target=s.monitor,daemon=True).start();threading.Thread(target=s.scan,daemon=True).start()
+        s.start=time.time();s.ground=s.back=s.near=s.pos();s.events=[];s.failed=[];s.aimed=None;s.mem=Memory(memory);s.remember();s.stuck=[];s.track=[];s.alive=True;s.radar=Radar();s.machines=Machines();s.known=[];s.asked=set();s.leave={};threading.Thread(target=s.monitor,daemon=True).start();threading.Thread(target=s.scan,daemon=True).start()
     def hp(s):return s.f32(HP,1)
     def say(s,*a):
         t=' '.join(str(round(v,2)) if isinstance(v,float) else str(v) for v in a);l=f'{time.time()-s.start:6.1f} {t}';print(l,flush=True);s.log.write(l+'\n');s.log.flush()
@@ -34,6 +50,7 @@ class Brain(Eyes):
         if not s.footing(p):return
         if math.dist(p,s.near)>2:s.back,s.near=s.near,p             # where the hero came from
         if not s.trail or min(math.dist(p,q) for q in s.trail)>1.0:s.trail.append(p)
+        if not s.transient() and (not s.known or min(math.dist(p,q) for q in s.known)>2):s.known.append(p)          # unlike the trail never forgotten
         L.safe(*p);L.mark(p[0],p[1],p[2],1,-.3,1);s.ground=p
     def feel(s):
         h=s.hp()
@@ -73,9 +90,9 @@ class Brain(Eyes):
         try:return len(s.read(collision.ROOT,8))==8
         except OSError:return False
     def scan(s):
-        """Background: the radar."""
+        """Background: the radar and the memory of the machines."""
         while s.alive and not s.worlds:
-            try:s.radar.feed(time.time(),collision.boxes(s.read))
+            try:b=collision.boxes(s.read);t=time.time();s.radar.feed(t,b);s.machines.feed(t,b)
             except (OSError,struct.error):pass
             time.sleep(.12)
     def transient(s):
@@ -276,6 +293,25 @@ class Brain(Eyes):
         return False
     def wall(s,q,dx,dz):
         return any(L.wall(q[0]+dx*d,q[1],q[2]+dz*d) for d in (.25,.5,.75))
+    def await_machine(s):
+        """Nothing new in reach: go where a big thing comes by again and again, and watch it for a whole turn. True when that was tried."""
+        me=s.pos()
+        for size,i,c in s.machines.carriers():
+            if i in s.asked or s.rests.get(i):continue
+            by=[q for q in s.known if math.hypot(q[0]-c[0],q[2]-c[2])<size/2+10 and abs(q[1]-c[1])<6 and math.dist(q,me)<34]
+            if not by:continue
+            s.asked.add(i);q=min(by,key=lambda q:math.dist(q,me));s.say('  body',i,'of',size,'m keeps coming back to',*c,', going to',*q)
+            for _ in range(8):
+                if math.dist(s.pos(),q)<2:break
+                s.look();s.here();way,_=s.plan(s.trail,q)
+                if not way or len(way)<2 or math.dist(way[-1][:3],q)>1.5:break
+                r,b=s.follow(way)
+                if r is False:s.fallen(b,way[0]);return True
+                if s.threat() and not s.transient():s.combat()
+            p=s.pos()
+            if math.hypot(p[0]-c[0],p[2]-c[2])>size/2+14 or s.transient():s.say('  not reached');continue
+            h=s.hp();s.say('  rests (cells, seconds):',s.cycle(i,ready=lambda:s.hp()>h-1.5));return True
+        return False
     def gallery(s,every=10):
         def go():
             i=0
@@ -292,7 +328,7 @@ class Brain(Eyes):
             if not s.feel():s.fallen();continue
             if s.deaths!=lives:
                 lives=s.deaths
-                pushed.clear();seen.clear();tried=redo=None;done.clear()        # the world is back in an earlier state: what was started before is not any more
+                pushed.clear();seen.clear();s.asked.clear();tried=redo=None;done.clear()        # the world is back in an earlier state: what was started before is not any more
             s.look();s.learn();s.here()
             transient=s.transient()                            # then on at once: no fight, no looking around
             if not transient and s.threat():s.combat();continue
@@ -335,11 +371,12 @@ class Brain(Eyes):
                     seen.update(big);h=s.hp();f=s.watch(4,ready=lambda:s.hp()>h-1.5);s.say('  watched moving',big,'lasting surfaces on',f)
                     if f:continue
             if not path or len(path)<2 or info[1]<.8:
+                if s.await_machine():continue
                 # dead end: the world may change (doors, machines, scenes), so wait a little, use things, then go over the area again
                 idle+=1;h=s.hp();f=s.watch(ready=lambda:s.hp()>h-1.5);s.say('  nothing new in reach, dead end',idle,'watched: lasting surfaces on',f)
                 if idle%4==1 and not s.moves():s.unlock();continue
                 if idle%4==2:s.tap('triangle',.15);time.sleep(1.2)
-                if idle%4==3:s.trail=[s.pos()];seen.clear();pushed.clear();L.forget(.4);s.say('  going over the area again')
+                if idle%4==3:s.trail=[s.pos()];seen.clear();pushed.clear();s.asked.clear();L.forget(.4);s.say('  going over the area again')
                 if idle>40:return False
                 continue
             q=s.pos();r,b=s.follow(path)

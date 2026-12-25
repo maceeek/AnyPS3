@@ -182,6 +182,28 @@ class BotRadarTests(unittest.TestCase):
         self.assertEqual(r.living((.9, 0, 0), 6, 9.), [])    # not seen any more
 
 
+class BotMachineTests(unittest.TestCase):
+    def test_only_a_big_body_that_returns_to_a_long_rest_counts_also_while_it_is_away(self):
+        from anyps3_bot.brain import Machines
+        m = Machines()
+        up, down = (0., 10., 0.), (5., 0., 5.)
+        for tick in range(400):                       # 40 s, ten looks per second
+            t = tick/10
+            turn = t % 14                             # 8 s below, 2 s on the way, 2 s above, 2 s on the way
+            lift = (down if turn < 8 else (1.+turn, 5., turn) if turn < 10 else up if turn < 12 else (turn-9, 4., turn))
+            m.feed(t, {1: (lift, 20.), 2: (lift, 2.), 3: ((0. if t < 20 else 9., 0., 0.), 20.), 4: ((t, 0., 0.), 20.)})
+        self.assertGreater(math.dist(lift, down), 2)  # away at the last look
+        self.assertEqual(m.carriers(), [(20., 1, down)])                     # not the small one, the one that moved once, the wanderer
+
+    def test_the_largest_comes_first(self):
+        from anyps3_bot.brain import Machines
+        m = Machines()
+        for tick in range(300):
+            t = tick/10
+            m.feed(t, {i: ((0. if t % 10 < 5 else 3., 0., 10.*i), size) for i, size in ((1, 4.), (2, 30.), (3, 8.))})
+        self.assertEqual([i for _, i, _ in m.carriers()][::2], [2, 3, 1])    # each has two resting places
+
+
 class BotMemoryTests(unittest.TestCase):
     def test_experience_survives_and_belongs_to_its_level(self):
         from anyps3_bot.memory import Memory

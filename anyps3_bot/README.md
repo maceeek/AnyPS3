@@ -15,7 +15,7 @@ No route, room, object position or timing of the level is in the code. In every 
    where pushing opened a way.
 
 Special means when the map shows nothing new: push along the end of a way (doors, triggers), watch moving machines for surfaces that
-stay, wait for platforms that come and go, look around with every shoulder button when the stick does not move the hero.
+stay, wait for platforms that come and go, go to big machines that were seen to come back to the same place, look around with every shoulder button when the stick does not move the hero.
 
 What is specific to this game, not to the level: the addresses of position, camera, health and the physics hub, and the measured reach of the jumps.
 The bot stops with `RESULT level completed` when the game replaces the static world by another one.
@@ -32,7 +32,7 @@ python -m anyps3_bot.brain RUN_DIRECTORY --trigger FILE --out NEW_DIRECTORY --se
 `--memory FILE` keeps deaths, deadly depths, places that opened a way and the order of buttons that freed the hero for later runs. In the
 measurements so far it brought no gain, so it is off by default. Delete the file to start from nothing.
 
-Exit code 0: level completed. In 7 of 7 uninterrupted runs it was, with 0–3 deaths
+Exit code 0: level completed. The current version did it in 7 of 7 runs, with 0–3 deaths, in 13–23 minutes
 ([record](../docs/knowledge/experiments/2026-12-23-level-bot.md)).
 
 Requires Linux, a C compiler and ImageMagick. `NEW_DIRECTORY` receives `log.txt` and a picture every ten seconds.

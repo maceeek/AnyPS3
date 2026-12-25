@@ -5,7 +5,9 @@
 - **Level bot:** goal reached; second version 7 of 7 uninterrupted runs, 0–3 deaths ([record](experiments/2026-12-23-level-bot.md)). Branch `claude/level-bot`, pushed, PR #24 to `main` open.
 - **Stop 18688:** cause found and fixed, with a queue recorder, SPU barrier commands, 64-bit flip times, cache clean-up and far fewer disk writes
   ([record](experiments/2026-12-24-flight-recorder.md)). Build **1091**. On the same branch (PR #24).
-- **Open:** the bot loses time at the flying debris (one of three runs of 1090 did not finish in 1800 s); `--memory` without a gain.
+- **2026-12-25:** 17 more silent runs of 1091, all completed, no game stop. Third bot version (branch `claude/bot-machines`) waits for machines that
+  keep coming back: 1 of 7 runs instead of 5 of 7 searched the debris area again; a gain in time is likely but not proven.
+- **Open:** the new rule may visit machines that lead nowhere first (run g1); `--memory` without a gain.
 - **Rebuild GUI builds:** the step limit of 10^12 ended the game after about 25 min.
 
 ## State — 2026-12-23 (PC)
